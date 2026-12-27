@@ -1,0 +1,22 @@
+name: Build macOS
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Probe LenoLang runtime sources
+        run: |
+          echo "== repo entry files =="
+          ls -1 *.leno leno.toml resource.toml | head -n 20
+          echo "== local leno =="
+          command -v leno || echo "leno: not installed"
+          echo "== brew formula =="
+          brew search leno || true
+          echo "== official download page =="
+          curl -sS -L --max-time 20 -o /tmp/leno-download.html -w "HTTP %{http_code}\n" https://s4.v100.vip:19416/download.html || true
+          head -c 2000 /tmp/leno-download.html || true
