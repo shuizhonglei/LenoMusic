@@ -6,17 +6,46 @@ jobs:
   build:
     runs-on: macos-15
     steps:
-      - name: Checkout code
+      - name: Checkout LenoMusic
         uses: actions/checkout@v4
+        with:
+          path: LenoMusic
 
-      - name: Probe LenoLang runtime sources
+      - name: Clone LenoLang source
         run: |
-          echo "== repo entry files =="
-          ls -1 *.leno leno.toml resource.toml | head -n 20
-          echo "== local leno =="
-          command -v leno || echo "leno: not installed"
-          echo "== brew formula =="
-          brew search leno || true
-          echo "== official download page =="
-          curl -sS -L --max-time 20 -o /tmp/leno-download.html -w "HTTP %{http_code}\n" https://s4.v100.vip:19416/download.html || true
-          head -c 2000 /tmp/leno-download.html || true
+          git clone --depth 1 https://github.com/cheng8214/LenoLang.git LenoLang-src
+
+      - name: Build leno and leno_vm
+        working-directory: LenoLang-src
+        env:
+          CC: clang
+        run: |
+          chmod +x build.sh build_vm.sh
+          ./build.sh
+          ./build_vm.sh
+
+      - name: Verify artifacts
+        working-directory: LenoLang-src
+        run: |
+          ARCH="$(uname -m)"
+          echo "ARCH=$ARCH"
+          file build/leno build/leno_vm
+          test -x build/leno
+          test -x build/leno_vm
+
+      - name: Package
+        run: |
+          ARCH="$(uname -m)"
+          mkdir -p dist
+          cp LenoLang-src/build/leno LenoLang-src/build/leno_vm LenoLang-src/LICENSE dist/
+          cd dist
+          zip -r "../LenoLang-macos-${ARCH}.zip" .
+          cd ..
+          shasum -a 256 "LenoLang-macos-${ARCH}.zip"
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LenoLang-macos-${{ runner.arch }}
+          path: LenoLang-macos-*.zip
+          if-no-files-found: error
