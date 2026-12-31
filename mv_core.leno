@@ -1,0 +1,1127 @@
+// mv_core.leno — MV 搜索与直链解析（网易云 / 酷狗 / 哔哩哔哩 / 哔哩哔哩KTV版 / 头条视频 / 抖音分享链接 统一选最优画质）
+//
+// 设计（2026-12-26；v21 新增 头条视频搜索 + 抖音分享链接解析）：
+//   · v21：抖音网页端匿名搜索已被官方拦截（2483 需登录 / H5 风控 verify_check），因此抖音只做
+//     公开分享页解析（搜索框粘贴抖音分享链接或视频 ID）；另新增字节系免登录「头条视频」搜索源。
+//   · v21：头条视频：so.toutiao.com/pd=video 搜索 → m.toutiao.com/i<gid>/info/ 播放令牌 →
+//     vod.bytedanceapi.com GetPlayInfo 直链（实测 720P/1080P 均可播）
+//   · 收藏列表/任意歌曲点全屏右上「播放 MV」⇒ 宿主用线程调 find_candidates(keyword)（标题 + 歌手）
+//   · 同时查：① 网易云 MV（1080/720/480/240）② 酷狗 MV（hd 540 / sd 360 / ld 240）
+//     ③ 哔哩哔哩（qn=80 取 1080P；过滤翻唱/教学/合集/伴奏，官方/高清/修复版加权，
+//        取前 2 个合格候选逐个解析真实画质；无结果再补查「官方MV」）
+//     ④ 哔哩哔哩 KTV 版（搜「KTV / 卡拉OK / KTV版」；优先非伴奏 KTV 字幕版，验证前 2 个候选画质）
+//     - 每个源都先按「歌名 + 歌手」打分匹配；对不上（例如网易云没有周杰伦版权）直接换下一个源 ✓
+//     - pick_best 统一按画质分数取最高一个（1080P > 720P > 540P > 360P > 240P）✓
+//     - 已有 1080P 时不再请求 KTV 版，减少耗时与接口压力 ✓
+//   · B站搜索带匿名 buvid Cookie，避免连续搜索被返回 HTML 拦截页；拦截时刷新 Cookie 重试 ✓
+//   · 返回 [歌名, 歌手, 来源名, 播放直链, 画质分, 画质标签]；全失败返回六项空串（不抛异常 ✓）
+//
+// 实测（2026-12-26，本机 curl 验过）：
+//   网易云 搜索 GET https://music.163.com/api/cloudsearch/pc?...&type=1004
+//          详情 GET https://music.163.com/api/mv/detail?id=<id>  ⇒ data.brs.{1080,720,480,240}
+//   酷狗   搜索 GET http://mobilecdn.kugou.com/api/v3/search/mv?keyword=...&page=1&pagesize=N
+//          取链 GET http://m.kugou.com/app/i/mv.php?cmd=100&hash=<hash>&ismp3=0 ⇒ mvdata.hd.downurl
+//   哔哩   搜索 GET https://api.bilibili.com/x/web-interface/search/type?search_type=video&keyword=...
+//          详情 GET https://api.bilibili.com/x/web-interface/view?bvid=<bv> ⇒ data.cid
+//          取流 GET https://api.bilibili.com/x/player/playurl?bvid=...&cid=...&qn=64&fnval=1&platform=html5&high_quality=1
+//                ⇒ data.durl[0].url（720P mp4 ✓）
+import jsons
+import strings
+import "WebNet" as net
+import "./common_util.leno" as util   // ★ 2026-12-28：httpGet 系列单一实现
+use util.CancelToken
+use net.(HttpClient, Response)
+
+const UA = util.UA
+const UA_MOBILE = util.UA_MOBILE
+
+// ★ v30：MV 全链路统一具名结构体（不再使用数组行协议）
+export struct MvHit {
+    string id = ""
+    string name = ""
+    string artist = ""
+}
+export struct BiliRow {
+    string bvid = ""
+    string title = ""
+    string author = ""
+    string duration = ""
+}
+export struct ToutiaoRow {
+    string gid = ""
+    string title = ""
+    string media = ""
+    string duration = ""
+    string vid = ""
+}
+export struct ToutiaoPlay {
+    int quality = 0
+    string qlabel = ""
+    string url = ""
+}
+export struct MvCandidate {
+    string title = ""
+    string artist = ""
+    string src = ""
+    string url = ""
+    int quality = 0
+    string qlabel = ""
+    float dur = 0.0
+}
+
+func empty_candidate(): MvCandidate {
+    return new MvCandidate()
+}
+
+export func useragent(): string { return UA }
+
+// ==================== 文本匹配 ====================
+func norm(string s): string {
+    return s.to_lower().replace(" ", "").replace("　", "")
+}
+
+func contains_either(string a, string b): bool {
+    string na = norm(a)
+    string nb = norm(b)
+    if nb == "" { return false }
+    return strings.has(na, nb) or strings.has(nb, na)
+}
+
+func is_cover_text(string s): bool {
+    string low = s.to_lower()
+    return strings.has(low, "cover") or strings.has(low, "翻唱")
+}
+
+// ★ v16：全局过滤明显不是完整 MV 的条目（宣传片/预告/翻唱/伴奏/DJ混音/合集/片段等）✓
+export func mv_title_ok(string name): bool {
+    string low = name.to_lower()
+    Array[string] bad = ["宣传片", "预告", "花絮", "采访", "幕后", "纪录片",
+        "消音", "纯音乐", "无人声", "instrumental", "翻唱", "cover",
+        "教学", "教程", "钢琴", "吉他", "尤克里里", "贝斯", "改编", "串烧",
+        "合集", "精选", "收录", "一次看", "铃声", "片段", "花絮", "采访", "reaction",
+        "伴奏", "舞蹈", "混剪", "剪辑", "remix", " mix", "混音", "dj版", "dj "]
+    for bad to w {
+        if strings.has(low, w) { return false }
+    }
+    return true
+}
+
+// 打分：歌名对上给 10 分；歌手对上再给 10 分（对不上扣 5 分 ⇒ 标题对上但歌手不对会被筛掉 ✓）
+//   歌手名也可能出现在标题里（B 站视频标题常写「周杰伦 - 晴天」）⇒ 两处都查 ✓
+// ★ v16：标题含 cover/翻唱 时，不把标题里的原唱歌手当成匹配（避免「小幸运(cover田馥甄)」被误判）✓
+export func match_score(string name, string artist, string wantTitle, string wantArtist): int {
+    int sc = 0
+    if wantTitle != "" and contains_either(name, wantTitle) { sc = sc + 10 }
+    if wantArtist != "" {
+        bool artist_in_name = contains_either(name, wantArtist)
+        if is_cover_text(name) { artist_in_name = false }
+        if contains_either(artist, wantArtist) or artist_in_name {
+            sc = sc + 10
+        } else {
+            sc = sc - 5
+        }
+    } else {
+        sc = sc + 5
+    }
+    return sc
+}
+
+func best_row(Array[MvHit] rows, string wantTitle, string wantArtist): int {
+    int best = -1
+    int bs = 0
+    int need = 10
+    if wantTitle != "" and wantArtist != "" { need = 15 }
+    int i = 0
+    while i < rows.len() {
+        if mv_title_ok(rows[i].name) {
+            int s = match_score(rows[i].name, rows[i].artist, wantTitle, wantArtist)
+            if s > bs {
+                bs = s
+                best = i
+            }
+        }
+        i = i + 1
+    }
+    if bs < need { return -1 }
+    return best
+}
+
+func strip_tags(string s): string {
+    string t = s.replace("<em class=\"keyword\">", "").replace("</em>", "")
+    t = t.replace("<em class=\"keyword\">", "")
+    return strings.trim(t)
+}
+
+func split_kw(string kw): Array[string] {
+    string title = strings.trim(kw)
+    string artist = ""
+    Array[string] parts = strings.split(kw, " - ")
+    if parts.len() >= 2 {
+        title = strings.trim(parts[0])
+        artist = strings.trim(parts[1])
+    }
+    return [title, artist]
+}
+
+// ==================== ① 网易云音乐 MV ====================
+export func netease_search_url(string kw, int limit): string {
+    int n = limit
+    if n <= 0 { n = 6 }
+    return "https://music.163.com/api/cloudsearch/pc" + net.buildQuery({
+        "csrf_token": "", "s": kw, "type": "1004", "offset": "0", "limit": _str(n)
+    })
+}
+
+export func parse_netease_search(string body, int limit): Array[MvHit] {
+    Array[MvHit] rows = []
+    var root = jsons.decode(body) as Dict[string, any]
+    if root == null { return rows }
+    var result = root["result"] as Dict[string, any]
+    if result == null { return rows }
+    var arr = result["mvs"]
+    if arr is Array {
+        int i = 0
+        while i < arr.len() {
+            if limit > 0 and rows.len() >= limit { break }
+            var m = arr[i] as Dict[string, any]
+            i = i + 1
+            if m == null { continue }
+            string id = _str(jsons.get_int(m, "id", 0))
+            string name = jsons.get_str(m, "name", "")
+            string artist = jsons.get_str(m, "artistName", "")
+            if id == "" or id == "0" or name == "" { continue }
+            rows.add(new MvHit(id = id, name = name, artist = artist))
+        }
+    }
+    return rows
+}
+
+export func netease_detail_url(string id): string {
+    return "https://music.163.com/api/mv/detail?id=" + net.urlEncode(id)
+}
+
+export func parse_netease_url(string body): string {
+    var root = jsons.decode(body) as Dict[string, any]
+    if root == null { return "" }
+    var d = root["data"] as Dict[string, any]
+    if d == null { return "" }
+    var brs = d["brs"] as Dict[string, any]
+    if brs == null { return "" }
+    Array[string] keys = ["1080", "720", "480", "240"]
+    for keys to k {
+        string u = jsons.get_str(brs, k, "")
+        if u.starts_with("http") { return u }
+    }
+    return ""
+}
+
+// ★ v14：返回网易云实际可用的最高画质（1080 / 720 / 480 / 240；0 = 无直链）
+export func parse_netease_quality(string body): int {
+    var root = jsons.decode(body) as Dict[string, any]
+    if root == null { return 0 }
+    var d = root["data"] as Dict[string, any]
+    if d == null { return 0 }
+    var brs = d["brs"] as Dict[string, any]
+    if brs == null { return 0 }
+    Array[string] keys = ["1080", "720", "480", "240"]
+    Array[int] vals = [1080, 720, 480, 240]
+    int i = 0
+    while i < keys.len() {
+        string u = jsons.get_str(brs, keys[i], "")
+        if u.starts_with("http") { return vals[i] }
+        i = i + 1
+    }
+    return 0
+}
+
+export func quality_label(int q): string {
+    if q <= 0 { return "" }
+    if q >= 1080 { return "1080P" }
+    if q >= 720 { return "720P" }
+    if q >= 540 { return "540P" }
+    if q >= 480 { return "480P" }
+    if q >= 360 { return "360P" }
+    if q >= 240 { return "240P" }
+    return _str(q) + "P"
+}
+
+func try_netease(string kw, string title, string artist): MvCandidate {
+    MvCandidate none = empty_candidate()
+    string body = util.httpGet(netease_search_url(kw, 10), "https://music.163.com/")
+    if body == "" { return none }
+    Array[MvHit] rows = parse_netease_search(body, 10)
+    if rows.len() == 0 { return none }
+    int best = best_row(rows, title, artist)
+    if best < 0 { return none }
+    string id = rows[best].id
+    string dbody = util.httpGet(netease_detail_url(id), "https://music.163.com/")
+    string url = parse_netease_url(dbody)
+    if url == "" { return none }
+    int q = parse_netease_quality(dbody)
+    return new MvCandidate(title = rows[best].name, artist = rows[best].artist, src = "网易云音乐",
+        url = url, quality = q, qlabel = quality_label(q))
+}
+
+// ==================== ② 酷狗 MV ====================
+export func kugou_search_url(string kw, int limit): string {
+    int n = limit
+    if n <= 0 { n = 6 }
+    return "http://mobilecdn.kugou.com/api/v3/search/mv" + net.buildQuery({
+        "keyword": kw, "page": "1", "pagesize": _str(n)
+    })
+}
+
+export func parse_kugou_search(string body, int limit): Array[MvHit] {
+    Array[MvHit] rows = []
+    var root = jsons.decode(body) as Dict[string, any]
+    if root == null { return rows }
+    var data = root["data"] as Dict[string, any]
+    if data == null { return rows }
+    var arr = data["info"]
+    if arr is Array {
+        int i = 0
+        while i < arr.len() {
+            if limit > 0 and rows.len() >= limit { break }
+            var m = arr[i] as Dict[string, any]
+            i = i + 1
+            if m == null { continue }
+            string hash = jsons.get_str(m, "hash", "")
+            string name = jsons.get_str(m, "filename", "")
+            string artist = jsons.get_str(m, "singername", "")
+            if hash == "" or name == "" { continue }
+            rows.add(new MvHit(id = hash, name = name, artist = artist))
+        }
+    }
+    return rows
+}
+
+export func kugou_mv_url(string hash): string {
+    return "http://m.kugou.com/app/i/mv.php?cmd=100&ismp3=0&hash=" + net.urlEncode(hash)
+}
+
+export func parse_kugou_url(string body): string {
+    var root = jsons.decode(body) as Dict[string, any]
+    if root == null { return "" }
+    var mv = root["mvdata"] as Dict[string, any]
+    if mv == null { return "" }
+    Array[string] qs = ["hd", "sd", "ld"]
+    for qs to k {
+        var q = mv[k] as Dict[string, any]
+        if q == null { continue }
+        string u = jsons.get_str(q, "downurl", "")
+        if not u.starts_with("http") {
+            var bk = q["backupdownurl"]
+            if bk is Array and bk.len() > 0 { u = _str(bk[0]) }
+        }
+        if u.starts_with("http") { return u }
+    }
+    return ""
+}
+
+// ★ v14：返回酷狗实际可用画质（hd=540P / sd=360P / ld=240P；0 = 无直链）
+export func parse_kugou_quality(string body): int {
+    var root = jsons.decode(body) as Dict[string, any]
+    if root == null { return 0 }
+    var mv = root["mvdata"] as Dict[string, any]
+    if mv == null { return 0 }
+    Array[string] qs = ["hd", "sd", "ld"]
+    Array[int] vals = [540, 360, 240]
+    int i = 0
+    while i < qs.len() {
+        var q = mv[qs[i]] as Dict[string, any]
+        if q != null {
+            string u = jsons.get_str(q, "downurl", "")
+            if not u.starts_with("http") {
+                var bk = q["backupdownurl"]
+                if bk is Array and bk.len() > 0 { u = _str(bk[0]) }
+            }
+            if u.starts_with("http") { return vals[i] }
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+func try_kugou(string kw, string title, string artist): MvCandidate {
+    MvCandidate none = empty_candidate()
+    string body = util.httpGet(kugou_search_url(kw, 10), "http://m.kugou.com/")
+    if body == "" { return none }
+    Array[MvHit] rows = parse_kugou_search(body, 10)
+    if rows.len() == 0 { return none }
+    int best = best_row(rows, title, artist)
+    if best < 0 { return none }
+    string hash = rows[best].id
+    string mbody = util.httpGet(kugou_mv_url(hash), "http://m.kugou.com/")
+    string url = parse_kugou_url(mbody)
+    if url == "" { return none }
+    int q = parse_kugou_quality(mbody)
+    return new MvCandidate(title = rows[best].name, artist = rows[best].artist, src = "酷狗",
+        url = url, quality = q, qlabel = quality_label(q))
+}
+
+// ==================== ③ 哔哩哔哩 ====================
+// ★ v15：B站匿名 Cookie —— 连续搜索不加 Cookie 容易被反爬返回 HTML 拦截页；
+//   先取一次 buvid3/buvid4 并缓存，请求搜索/详情/取流时都带上；失败时刷新重试 ✓
+var gBiliCookie = ""
+
+func bili_cookie(): string {
+    if gBiliCookie != "" { return gBiliCookie }
+    string body = util.httpGet("https://api.bilibili.com/x/frontend/finger/spi", "https://www.bilibili.com/")
+    if body == "" { return "" }
+    var root = jsons.decode(body) as Dict[string, any]
+    if root == null { return "" }
+    var data = root["data"] as Dict[string, any]
+    if data == null { return "" }
+    string b3 = jsons.get_str(data, "b_3", "")
+    string b4 = jsons.get_str(data, "b_4", "")
+    if b3 != "" {
+        gBiliCookie = "buvid3=" + b3
+        if b4 != "" { gBiliCookie = gBiliCookie + "; buvid4=" + b4 }
+    }
+    return gBiliCookie
+}
+
+export func reset_bili_cookie() {
+    gBiliCookie = ""
+}
+
+func biliGet(string url, string referer): string {
+    return util.httpGetH(url, referer, bili_cookie())
+}
+
+export func bili_search_url(string kw, int limit): string {
+    int n = limit
+    if n <= 0 { n = 10 }
+    return "https://api.bilibili.com/x/web-interface/search/type" + net.buildQuery({
+        "search_type": "video", "keyword": kw, "page": "1", "page_size": _str(n)
+    })
+}
+
+// 返回 BiliRow（时长解析失败为 0 ✓）
+export func parse_bili_search(string body, int limit): Array[BiliRow] {
+    Array[BiliRow] rows = []
+    var root = jsons.decode(body) as Dict[string, any]
+    if root == null { return rows }
+    if jsons.get_int(root, "code", -1) != 0 { return rows }
+    var data = root["data"] as Dict[string, any]
+    if data == null { return rows }
+    var arr = data["result"]
+    if arr is Array {
+        int i = 0
+        while i < arr.len() {
+            if limit > 0 and rows.len() >= limit { break }
+            var m = arr[i] as Dict[string, any]
+            i = i + 1
+            if m == null { continue }
+            string bv = jsons.get_str(m, "bvid", "")
+            string name = strip_tags(jsons.get_str(m, "title", ""))
+            string author = jsons.get_str(m, "author", "")
+            string ds = ""
+            // duration 在 JSON 里可能是字符串 "4:56"，也可能直接是秒数
+            var dv = m["duration"]
+            if dv is string { ds = _str(dv) }
+            else { if dv != null { ds = _str(dv) } }
+            if bv == "" or name == "" { continue }
+            rows.add(new BiliRow(bvid = bv, title = name, author = author, duration = ds))
+        }
+    }
+    return rows
+}
+
+export func parse_bili_duration(string s): int {
+    string t = strings.trim(s)
+    if t == "" { return 0 }
+    Array[string] parts = strings.split(t, ":")
+    if parts.len() == 2 {
+        try { return _int(parts[0]) * 60 + _int(parts[1]) } catch e { return 0 }
+    }
+    if parts.len() == 3 {
+        try { return _int(parts[0]) * 3600 + _int(parts[1]) * 60 + _int(parts[2]) } catch e { return 0 }
+    }
+    try { return _int(t) } catch e { return 0 }
+}
+
+// ★ v15：B站搜索统一带 Cookie，遇拦截自动刷新 Cookie 重试（最多 3 次）
+func bili_search_rows(string kw, int limit): Array[BiliRow] {
+    Array[BiliRow] rows = []
+    int tries = 0
+    while tries < 3 and rows.len() == 0 {
+        string body = biliGet(bili_search_url(kw, limit), "https://search.bilibili.com/")
+        if body != "" { rows = parse_bili_search(body, limit) }
+        tries = tries + 1
+        if rows.len() == 0 and tries < 3 {
+            reset_bili_cookie()
+            sleep(700)
+        }
+    }
+    return rows
+}
+
+export func bili_view_url(string bvid): string {
+    return "https://api.bilibili.com/x/web-interface/view?bvid=" + net.urlEncode(bvid)
+}
+
+export func parse_bili_cid(string body): string {
+    var root = jsons.decode(body) as Dict[string, any]
+    if root == null { return "" }
+    var data = root["data"] as Dict[string, any]
+    if data == null { return "" }
+    int cid = jsons.get_int(data, "cid", 0)
+    if cid <= 0 { return "" }
+    return _str(cid)
+}
+
+export func bili_play_url(string bvid, string cid): string {
+    return "https://api.bilibili.com/x/player/playurl" + net.buildQuery({
+        "bvid": bvid, "cid": cid, "qn": "80", "fnval": "1",
+        "platform": "html5", "high_quality": "1"
+    })
+}
+
+export func parse_bili_url(string body): string {
+    var root = jsons.decode(body) as Dict[string, any]
+    if root == null { return "" }
+    var data = root["data"] as Dict[string, any]
+    if data == null { return "" }
+    var durl = data["durl"]
+    if durl is Array {
+        int i = 0
+        while i < durl.len() {
+            var m = durl[i] as Dict[string, any]
+            i = i + 1
+            if m == null { continue }
+            string u = jsons.get_str(m, "url", "")
+            if u.starts_with("http") or u.starts_with("//") {
+                if u.starts_with("//") { u = "https:" + u }
+                return u
+            }
+        }
+    }
+    return ""
+}
+
+// ★ v14：以接口实际返回的 quality 为准（80=1080P / 64=720P / 32=480P / 16=360P）
+export func parse_bili_quality(string body): int {
+    var root = jsons.decode(body) as Dict[string, any]
+    if root == null { return 0 }
+    var data = root["data"] as Dict[string, any]
+    if data == null { return 0 }
+    int q = jsons.get_int(data, "quality", 0)
+    if q >= 80 { return 1080 }
+    if q >= 64 { return 720 }
+    if q >= 32 { return 480 }
+    if q >= 16 { return 360 }
+    return 0
+}
+
+func in_int_list(Array[int] arr, int v): bool {
+    for arr to x { if x == v { return true } }
+    return false
+}
+
+// ★ v16：普通 MV 候选过滤 —— 复用全局 mv_title_ok（翻唱/教学/合集/纯伴奏/宣传片/DJ混音等）✓
+export func bili_title_ok(string name): bool {
+    return mv_title_ok(name)
+}
+
+// ★ v16：统一给 B 站候选打分（普通 MV / KTV 模式）；-999 = 不合格
+export func bili_row_score(string name, string author, string durStr, string wantTitle, string wantArtist, bool ktvMode): int {
+    if ktvMode {
+        if not ktv_title_ok(name) { return -999 }
+    } else {
+        if not bili_title_ok(name) { return -999 }
+    }
+    // 时长过滤：单曲 MV 一般 45 秒～15 分钟；超长合集/串烧直接排除（0 = 未知，放行）
+    int dur = parse_bili_duration(durStr)
+    if dur > 0 and (dur < 45 or dur > 900) { return -999 }
+    int sc = match_score(name, author, wantTitle, wantArtist)
+    int need = 10
+    if wantTitle != "" and wantArtist != "" { need = 15 }
+    if sc < need { return -999 }
+    string low = name.to_lower()
+    if ktvMode {
+        // 非伴奏优先：同分时非伴奏 +1
+        if not strings.has(low, "伴奏") { sc = sc + 1 }
+    } else {
+        // ★ v16：官方 / 高清 / 修复版优先，靠前的更可能是真正的 MV
+        if strings.has(low, "官方") { sc = sc + 3 }
+        if strings.has(low, "mv") { sc = sc + 2 }
+        if strings.has(low, "高清") or strings.has(low, "修复") or strings.has(low, "4k") or strings.has(low, "1080") { sc = sc + 2 }
+        if strings.has(low, "完整版") { sc = sc + 1 }
+    }
+    return sc
+}
+
+// ★ v16：按分数取前 N 个合格候选（用于逐个解析真实画质，挑最高的 ✓）
+export func rank_bili_rows(Array[BiliRow] rows, string wantTitle, string wantArtist, bool ktvMode, int limit): Array[int] {
+    Array[int] out = []
+    if limit <= 0 { limit = 1 }
+    while out.len() < limit {
+        int bi = -1
+        int bs = -999
+        int i = 0
+        while i < rows.len() {
+            if not in_int_list(out, i) {
+                BiliRow r = rows[i]
+                int sc = bili_row_score(r.title, r.author, r.duration, wantTitle, wantArtist, ktvMode)
+                if sc > bs and sc > -999 {
+                    bs = sc
+                    bi = i
+                }
+            }
+            i = i + 1
+        }
+        if bi < 0 { break }
+        out.add(bi)
+    }
+    return out
+}
+
+func resolve_bili(string bv, string title, string author, string srcName): MvCandidate {
+    MvCandidate none = empty_candidate()
+    string vref = "https://www.bilibili.com/video/" + bv
+    string vbody = biliGet(bili_view_url(bv), vref)
+    string cid = parse_bili_cid(vbody)
+    if cid == "" { return none }
+    string pbody = biliGet(bili_play_url(bv, cid), vref)
+    string url = parse_bili_url(pbody)
+    if url == "" { return none }
+    int q = parse_bili_quality(pbody)
+    return new MvCandidate(title = title, artist = author, src = srcName, url = url,
+        quality = q, qlabel = quality_label(q))
+}
+
+func try_bili_rows(Array[BiliRow] rows, string title, string artist, string srcName, bool ktvMode, int maxTry): MvCandidate {
+    MvCandidate best = empty_candidate()
+    int bestq = -1
+    Array[int] idxs = rank_bili_rows(rows, title, artist, ktvMode, maxTry)
+    for idxs to idx {
+        MvCandidate cand = resolve_bili(rows[idx].bvid, rows[idx].title, rows[idx].author, srcName)
+        if cand.url != "" {
+            int q = cand.quality
+            if q > bestq {
+                bestq = q
+                best = cand
+            }
+            if bestq >= 1080 { return best }
+        }
+    }
+    return best
+}
+
+func try_bili(string kw, string title, string artist): MvCandidate {
+    MvCandidate none = empty_candidate()
+    Array[BiliRow] rows = bili_search_rows(kw + " MV", 10)
+    MvCandidate r = try_bili_rows(rows, title, artist, "哔哩哔哩", false, 2)
+    if r.url != "" { return r }
+    // ★ v16：第一次没找到合格结果时，补查「官方MV」
+    rows = bili_search_rows(kw + " 官方MV", 8)
+    r = try_bili_rows(rows, title, artist, "哔哩哔哩", false, 2)
+    if r.url != "" { return r }
+    return none
+}
+
+// ==================== ④ 哔哩哔哩 KTV 版（v15 新增）====================
+// 真 KTV 点播系统（雷石/视易/全民K歌）曲库不对外开放且需授权，没有公开直链；
+// 公开可用的 KTV 版 MV 主要在 B 站：按「歌名 歌手 KTV / 卡拉OK」搜索，
+// 优先选带字幕的 KTV 版；过滤翻唱、教学、串烧、合集、超长视频与纯伴奏（纯伴奏仅作兜底）✓
+export func ktv_title_ok(string name): bool {
+    string low = name.to_lower()
+    if not (strings.has(low, "ktv") or strings.has(low, "卡拉ok")) { return false }
+    Array[string] bad = ["消音", "纯音乐", "无人声", "instrumental", "翻唱", "cover",
+        "教学", "教程", "钢琴", "吉他", "尤克里里", "贝斯", "改编", "串烧",
+        "合集", "精选", "收录", "一次看", "铃声", "片段", "花絮", "采访", "reaction"]
+    for bad to w {
+        if strings.has(low, w) { return false }
+    }
+    return true
+}
+
+// 从 B 站搜索结果里选最合适的 KTV 版：
+//   先选不带「伴奏」的 KTV 版（分数最高、靠前）；没有时再兜底「KTV+伴奏」（如 KTV字幕版视频+伴奏）
+export func best_ktv_row(Array[BiliRow] rows, string wantTitle, string wantArtist): int {
+    Array[int] top = rank_bili_rows(rows, wantTitle, wantArtist, true, 1)
+    if top.len() == 0 { return -1 }
+    return top[0]
+}
+
+func try_bili_ktv(string kw, string title, string artist): MvCandidate {
+    // ★ v16：KTV / 卡拉OK / KTV版 三种关键词，前一种没结果再试下一种；每个关键词验证前 2 个候选画质
+    Array[string] suffixes = [" KTV", " 卡拉OK", " KTV版"]
+    for suffixes to suf {
+        Array[BiliRow] rows = bili_search_rows(kw + suf, 10)
+        if rows.len() == 0 { continue }
+        MvCandidate r = try_bili_rows(rows, title, artist, "哔哩哔哩 KTV版", true, 2)
+        if r.url != "" { return r }
+    }
+    return empty_candidate()
+}
+
+// ==================== ⑤ 抖音分享链接解析（v21 新增）====================
+// 抖音网页端「匿名搜索」已被官方拦截（网页搜索返回 status_code=2483“请先登录”，
+// H5 搜索接口返回 verify_check 风控），因此这里不伪装“搜索”，只做**公开分享页解析**：
+//   用户粘贴 https://v.douyin.com/xxx/ 或 https://www.douyin.com/video/<id> 到搜索框
+//   ⇒ 手机 UA 访问 https://www.iesdouyin.com/share/video/<id>/ ⇒ 解析 window._ROUTER_DATA
+//   ⇒ item_list[0].video.play_addr.url_list[0]（把 playwm 换成 play 去水印）
+// 实测（2026-12-27，本机 curl 验过）：桌面 UA 会 302 到 JS 壳页，手机 UA 返回 SSR JSON（约 70KB）✓
+func digits_only(string s): bool {
+    if s == "" { return false }
+    int i = 0
+    int n = s.byte_len()
+    while i < n {
+        int c = s.byte(i)
+        if c < 48 or c > 57 { return false }
+        i = i + 1
+    }
+    return true
+}
+
+export func is_douyin_link(string s): bool {
+    string t = strings.trim(s)
+    if t == "" { return false }
+    string low = t.to_lower()
+    if strings.has(low, "douyin.com") or strings.has(low, "iesdouyin.com") { return true }
+    if t.len() >= 15 and t.len() <= 20 and digits_only(t) { return true }
+    return false
+}
+
+export func douyin_video_id(string s): string {
+    string t = strings.trim(s)
+    if t.len() >= 15 and t.len() <= 20 and digits_only(t) { return t }
+    int st = -1
+    int p = strings.byte_find(t, "/video/", 0)
+    if p >= 0 { st = p + 7 }
+    if st < 0 {
+        p = strings.byte_find(t, "modal_id=", 0)
+        if p >= 0 { st = p + 9 }
+    }
+    if st < 0 { return "" }
+    int n = t.byte_len()
+    int e = st
+    while e < n {
+        int c = t.byte(e)
+        if c < 48 or c > 57 { break }
+        e = e + 1
+    }
+    if e <= st { return "" }
+    return strings.byte_slice(t, st, e - 1)
+}
+
+// 从 html[st] 的 '{' 开始做花括号配对（跳过字符串里的括号/转义），返回配对 '}' 的字节下标；-1 失败
+func json_obj_end(string s, int st): int {
+    int n = s.byte_len()
+    int depth = 0
+    bool in_str = false
+    bool esc = false
+    int i = st
+    while i < n {
+        int c = s.byte(i)
+        if in_str {
+            if esc { esc = false }
+            eif c == 92 { esc = true }
+            eif c == 34 { in_str = false }
+        } else {
+            if c == 34 { in_str = true }
+            eif c == 123 { depth = depth + 1 }
+            eif c == 125 {
+                depth = depth - 1
+                if depth == 0 { return i }
+            }
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+func json_after_marker(string s, string marker): string {
+    int p = strings.byte_find(s, marker, 0)
+    if p < 0 { return "" }
+    int b = strings.byte_find(s, "{", p + marker.byte_len())
+    if b < 0 { return "" }
+    int e = json_obj_end(s, b)
+    if e < 0 { return "" }
+    return strings.byte_slice(s, b, e)
+}
+
+export func parse_douyin_share(string html): MvCandidate {
+    MvCandidate none = empty_candidate()
+    string js = json_after_marker(html, "window._ROUTER_DATA")
+    if js == "" { return none }
+    var root = jsons.decode(js) as Dict[string, any]
+    if root == null { return none }
+    var ld = root["loaderData"] as Dict[string, any]
+    if ld == null { return none }
+    var page = ld["video_(id)/page"] as Dict[string, any]
+    if page == null { return none }
+    var vr = page["videoInfoRes"] as Dict[string, any]
+    if vr == null { return none }
+    var lst = vr["item_list"]
+    if lst is Array {
+        if lst.len() == 0 { return none }
+        var item = lst[0] as Dict[string, any]
+        if item == null { return none }
+        var video = item["video"] as Dict[string, any]
+        if video == null { return none }
+        var pa = video["play_addr"] as Dict[string, any]
+        if pa == null { return none }
+        var urls = pa["url_list"]
+        string u = ""
+        if urls is Array {
+            int k = 0
+            while k < urls.len() {
+                string x = _str(urls[k])
+                if x.starts_with("http") { u = x; break }
+                k = k + 1
+            }
+        }
+        if u == "" { return none }
+        u = u.replace("playwm", "play").replace("http://", "https://")
+        string desc = jsons.get_str(item, "desc", "")
+        string an = ""
+        var author = item["author"] as Dict[string, any]
+        if author != null { an = jsons.get_str(author, "nickname", "") }
+        int durMs = jsons.get_int(video, "duration", 0)
+        float dur = _float(_str(durMs)) / 1000.0
+        int q = 720
+        return new MvCandidate(title = desc, artist = an, src = "抖音", url = u,
+            quality = q, qlabel = quality_label(q), dur = dur)
+    }
+    return none
+}
+
+export func try_douyin_link(string kw): MvCandidate {
+    MvCandidate none = empty_candidate()
+    string s = strings.trim(kw)
+    if not is_douyin_link(s) { return none }
+    string low = s.to_lower()
+    string body = ""
+    if strings.has(low, "v.douyin.com") {
+        // 短链：手机 UA 跟随 302 到分享页，直接拿到含 _ROUTER_DATA 的 HTML
+        body = util.httpGetMobile(s, "https://www.douyin.com/")
+    } else {
+        string id = douyin_video_id(s)
+        if id == "" { return none }
+        body = util.httpGetMobile("https://www.iesdouyin.com/share/video/" + id + "/", "https://www.douyin.com/")
+    }
+    if body == "" { return none }
+    return parse_douyin_share(body)
+}
+
+// ==================== ⑥ 头条视频搜索（v21 新增）====================
+// 头条搜索是字节系里**免登录可用**的视频搜索入口（2026-12-27 实测）：
+//   搜索 GET https://so.toutiao.com/search?keyword=<kw>&pd=video
+//        ⇒ HTML 里每个卡片是 `call(T,{ data: {...}})`，data 为 JSON（display.summary.text / media_name /
+//          group_id / video_duration / vid）
+//   取链 GET https://m.toutiao.com/i<group_id>/info/ ⇒ data.play_auth_token_v2（base64 JSON）
+//        ⇒ GetPlayInfoToken（已带 AWS SigV4 签名）⇒ GET https://vod.bytedanceapi.com/?<token>
+//        ⇒ Result.Data.PlayInfoList[].MainPlayUrl / BackupPlayUrl（按 Height/Width 取最高）
+// 返回 [标题, 作者, 来源名, 直链, 画质分, 画质标签]
+export func toutiao_search_url(string kw): string {
+    return "https://so.toutiao.com/search" + net.buildQuery({"keyword": kw, "pd": "video"})
+}
+
+export func parse_toutiao_search(string html, int limit): Array[ToutiaoRow] {
+    Array[ToutiaoRow] rows = []
+    string needle = "call(T,{ data: "
+    int nlen = needle.byte_len()
+    int from = 0
+    int loops = 0
+    while loops < 80 {
+        loops = loops + 1
+        int p = strings.byte_find(html, needle, from)
+        if p < 0 { break }
+        int q = p + nlen
+        int st = strings.byte_find(html, "{", q)
+        if st < 0 { break }
+        int e = json_obj_end(html, st)
+        if e < 0 { break }
+        from = e + 1
+        if limit > 0 and rows.len() >= limit { break }
+        string js = strings.byte_slice(html, st, e)
+        var obj = jsons.decode(js) as Dict[string, any]
+        if obj == null { continue }
+        string gid = jsons.get_str(obj, "group_id", "")
+        int dur = jsons.get_int(obj, "video_duration", 0)
+        if gid == "" or dur <= 0 { continue }
+        string title = ""
+        var disp = obj["display"] as Dict[string, any]
+        if disp != null {
+            var summ = disp["summary"] as Dict[string, any]
+            if summ != null { title = jsons.get_str(summ, "text", "") }
+            if title == "" {
+                var ttl = disp["title"] as Dict[string, any]
+                if ttl != null { title = jsons.get_str(ttl, "text", "") }
+            }
+        }
+        if title == "" { title = jsons.get_str(obj, "title", "") }
+        if title == "" { continue }
+        string media = jsons.get_str(obj, "media_name", "")
+        rows.add(new ToutiaoRow(gid = gid, title = title, media = media,
+            duration = _str(dur), vid = jsons.get_str(obj, "vid", "")))
+    }
+    return rows
+}
+
+export func toutiao_row_score(string title, string media, string durStr, string wantTitle, string wantArtist): int {
+    if not mv_title_ok(title) { return -999 }
+    int dur = 0
+    if durStr != "" { dur = _int(durStr) }
+    if dur > 0 and (dur < 45 or dur > 900) { return -999 }
+    int sc = match_score(title, media, wantTitle, wantArtist)
+    int need = 10
+    if wantTitle != "" and wantArtist != "" { need = 15 }
+    if sc < need { return -999 }
+    string low = title.to_lower()
+    if strings.has(low, "官方") { sc = sc + 3 }
+    if strings.has(low, "mv") { sc = sc + 2 }
+    if strings.has(low, "高清") or strings.has(low, "超清") or strings.has(low, "修复") or strings.has(low, "4k") or strings.has(low, "1080") { sc = sc + 2 }
+    if strings.has(low, "完整版") { sc = sc + 1 }
+    return sc
+}
+
+export func rank_toutiao_rows(Array[ToutiaoRow] rows, string wantTitle, string wantArtist, int limit): Array[int] {
+    Array[int] out = []
+    if limit <= 0 { limit = 1 }
+    while out.len() < limit {
+        int bi = -1
+        int bs = -999
+        int i = 0
+        while i < rows.len() {
+            if not in_int_list(out, i) {
+                ToutiaoRow r = rows[i]
+                int sc = toutiao_row_score(r.title, r.media, r.duration, wantTitle, wantArtist)
+                if sc > bs and sc > -999 {
+                    bs = sc
+                    bi = i
+                }
+            }
+            i = i + 1
+        }
+        if bi < 0 { break }
+        out.add(bi)
+    }
+    return out
+}
+
+export func parse_toutiao_detail_token(string body): string {
+    var root = jsons.decode(body) as Dict[string, any]
+    if root == null { return "" }
+    var data = root["data"] as Dict[string, any]
+    if data == null { return "" }
+    string tok = jsons.get_str(data, "play_auth_token_v2", "")
+    if tok == "" { return "" }
+    string dec = ""
+    try { dec = strings.from_base64(tok) } catch e { return "" }
+    if dec == "" { return "" }
+    var tj = jsons.decode(dec) as Dict[string, any]
+    if tj == null { return "" }
+    return jsons.get_str(tj, "GetPlayInfoToken", "")
+}
+
+export func parse_toutiao_play(string body): ToutiaoPlay {
+    ToutiaoPlay none = new ToutiaoPlay()
+    var root = jsons.decode(body) as Dict[string, any]
+    if root == null { return none }
+    var res = root["Result"] as Dict[string, any]
+    if res == null { return none }
+    var pd = res["Data"] as Dict[string, any]
+    if pd == null { return none }
+    var list = pd["PlayInfoList"]
+    string bestUrl = ""
+    int bestQ = 0
+    if list is Array {
+        int i = 0
+        while i < list.len() {
+            var item = list[i] as Dict[string, any]
+            i = i + 1
+            if item == null { continue }
+            int h = jsons.get_int(item, "Height", 0)
+            int w = jsons.get_int(item, "Width", 0)
+            int q = h
+            if w > 0 and (q <= 0 or w < q) { q = w }
+            string u = jsons.get_str(item, "MainPlayUrl", "")
+            if u == "" { u = jsons.get_str(item, "BackupPlayUrl", "") }
+            if u != "" and u.starts_with("http") and (bestUrl == "" or q > bestQ) {
+                bestQ = q
+                bestUrl = u
+            }
+        }
+    }
+    if bestUrl == "" { return none }
+    if bestQ <= 0 { bestQ = 720 }
+    return new ToutiaoPlay(quality = bestQ, qlabel = quality_label(bestQ), url = bestUrl)
+}
+
+func resolve_toutiao(string gid, string title, string media): MvCandidate {
+    MvCandidate none = empty_candidate()
+    string ibody = util.httpGet("https://m.toutiao.com/i" + gid + "/info/", "https://www.toutiao.com/")
+    if ibody == "" { return none }
+    string token = parse_toutiao_detail_token(ibody)
+    if token == "" { return none }
+    string pbody = util.httpGet("https://vod.bytedanceapi.com/?" + token, "https://www.toutiao.com/")
+    if pbody == "" { return none }
+    ToutiaoPlay pq = parse_toutiao_play(pbody)
+    if pq.url == "" { return none }
+    return new MvCandidate(title = title, artist = media, src = "头条视频", url = pq.url,
+        quality = pq.quality, qlabel = pq.qlabel)
+}
+
+func try_toutiao_one(string q, string title, string artist): MvCandidate {
+    MvCandidate none = empty_candidate()
+    string body = util.httpGet(toutiao_search_url(q), "https://so.toutiao.com/")
+    if body == "" { return none }
+    Array[ToutiaoRow] rows = parse_toutiao_search(body, 20)
+    if rows.len() == 0 { return none }
+    Array[int] idxs = rank_toutiao_rows(rows, title, artist, 2)
+    MvCandidate best = empty_candidate()
+    int bestq = -1
+    for idxs to idx {
+        MvCandidate cand = resolve_toutiao(rows[idx].gid, rows[idx].title, rows[idx].media)
+        if cand.url != "" {
+            int qv = cand.quality
+            if qv > bestq {
+                bestq = qv
+                best = cand
+            }
+            if bestq >= 1080 { return best }
+        }
+    }
+    return best
+}
+
+func try_toutiao(string title, string artist): MvCandidate {
+    MvCandidate none = empty_candidate()
+    string q = title
+    if artist != "" { q = q + " " + artist }
+    MvCandidate r = try_toutiao_one(q + " MV", title, artist)
+    if r.url != "" { return r }
+    if artist != "" {
+        r = try_toutiao_one(title + " " + artist + " 完整版", title, artist)
+        if r.url != "" { return r }
+    }
+    return none
+}
+
+// ==================== 总入口（可在子线程里跑 ✓）====================
+// ★ v15：收藏/任意歌曲点「播放 MV」时，联网查 网易云 / 酷狗 / 哔哩哔哩，
+//   若最高画质还不到 1080P（或无结果），再查 哔哩哔哩 KTV版（KTV / 卡拉OK）兜底；
+//   各自选匹配歌曲的最高画质候选，再统一挑画质最高的一个（1080P > 720P > 540P > ...）✓
+export func find_candidates(string kw): Array[MvCandidate] {
+    return find_candidates_c(kw, null)
+}
+
+// ★ 2026-12-28：带取消令牌的版本 —— 超时 / 换任务时，线程在下一个音源前直接退出，不继续叠加请求
+export func find_candidates_c(string kw, util.CancelToken? tok): Array[MvCandidate] {
+    Array[MvCandidate] out = []
+    // ★ v21：抖音分享链接 / 视频 ID ⇒ 直接走分享页解析，不走关键词搜索（抖音匿名搜索已被官方拦截）
+    if is_douyin_link(kw) {
+        MvCandidate d = try_douyin_link(kw)
+        if d.url != "" { out.add(d) }
+        return out
+    }
+    if util.is_cancelled(tok) { return out }
+    Array[string] ka = split_kw(kw)
+    string title = ka[0]
+    string artist = ka[1]
+    if title == "" { return out }
+    MvCandidate r = try_netease(kw, title, artist)
+    if util.is_cancelled(tok) { return out }
+    if r.url != "" {
+        out.add(r)
+        if r.quality >= 1080 { return out }     // 已经是最高档，不用再等其它源 ✓
+    }
+    r = try_kugou(kw, title, artist)
+    if util.is_cancelled(tok) { return out }
+    if r.url != "" { out.add(r) }
+    r = try_bili(kw, title, artist)
+    if util.is_cancelled(tok) { return out }
+    if r.url != "" { out.add(r) }
+    // ★ v15：已有 1080P 就不再查 KTV；否则用 B 站 KTV版 兜底（热歌命中率更高）✓
+    int maxq = 0
+    for out to c {
+        if c.quality > maxq { maxq = c.quality }
+    }
+    if maxq < 1080 {
+        r = try_bili_ktv(kw, title, artist)
+        if util.is_cancelled(tok) { return out }
+        if r.url != "" {
+            out.add(r)
+            if r.quality > maxq { maxq = r.quality }
+        }
+    }
+    // ★ v21：头条视频搜索（字节系免登录入口；最高画质仍不足 1080P 时补一路）
+    if maxq < 1080 {
+        r = try_toutiao(title, artist)
+        if util.is_cancelled(tok) { return out }
+        if r.url != "" { out.add(r) }
+    }
+    return out
+}
+
+// ★ v31：换源用 —— 按既有源顺序查下一个尚未试过的备选播放源；全部试过/失败返回空候选
+//   tried 为已经播放/尝试过的来源名（如 "网易云音乐"、"酷狗"、"哔哩哔哩"、"哔哩哔哩 KTV版"、"头条视频"、"抖音"）
+func src_tried(Array[string] tried, string src): bool {
+    for tried to s {
+        if s == src { return true }
+    }
+    return false
+}
+
+export func find_next_candidate(string kw, Array[string] tried): MvCandidate {
+    return find_next_candidate_c(kw, tried, null)
+}
+
+export func find_next_candidate_c(string kw, Array[string] tried, util.CancelToken? tok): MvCandidate {
+    MvCandidate none = empty_candidate()
+    if kw == "" { return none }
+    if is_douyin_link(kw) {
+        if src_tried(tried, "抖音") { return none }
+        return try_douyin_link(kw)
+    }
+    Array[string] ka = split_kw(kw)
+    string title = ka[0]
+    string artist = ka[1]
+    if title == "" { return none }
+    MvCandidate r = none
+    if not src_tried(tried, "网易云音乐") {
+        r = try_netease(kw, title, artist)
+        if util.is_cancelled(tok) { return none }
+        if r.url != "" { return r }
+    }
+    if not src_tried(tried, "酷狗") {
+        r = try_kugou(kw, title, artist)
+        if util.is_cancelled(tok) { return none }
+        if r.url != "" { return r }
+    }
+    if not src_tried(tried, "哔哩哔哩") {
+        r = try_bili(kw, title, artist)
+        if util.is_cancelled(tok) { return none }
+        if r.url != "" { return r }
+    }
+    if not src_tried(tried, "哔哩哔哩 KTV版") {
+        r = try_bili_ktv(kw, title, artist)
+        if util.is_cancelled(tok) { return none }
+        if r.url != "" { return r }
+    }
+    if not src_tried(tried, "头条视频") {
+        r = try_toutiao(title, artist)
+        if util.is_cancelled(tok) { return none }
+        if r.url != "" { return r }
+    }
+    return none
+}
+
+export func pick_best(Array[MvCandidate] cands): MvCandidate {
+    MvCandidate best = empty_candidate()
+    int bq = -1
+    for cands to c {
+        if c.url == "" { continue }
+        int q = c.quality
+        if q > bq {
+            bq = q
+            best = c
+        }
+    }
+    return best
+}
+

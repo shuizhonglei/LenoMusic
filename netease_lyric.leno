@@ -16,6 +16,7 @@ import strings
 import files
 import "WebNet" as net
 import "./netease_crypto.leno" as wc
+import "./netcfg.leno" as netcfg   // ★ 2026-12-28：TLS 策略收敛
 
 use net.(HttpClient)
 use net.(Response)
@@ -139,7 +140,7 @@ export func fetchlyric_mode(string songid, string mode): string {
     client.setUserAgent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36")
     client.addHeaders(["Referer: " + BASE + "/", "Content-Type: application/x-www-form-urlencoded"])
     client.setTimeout(20000)
-    client.setSSLVerify(false, false)
+    netcfg.harden(client)
     string out = ""
     try {
         string payload = "{\"id\":\"" + songid + "\",\"lv\":\"-1\",\"kv\":\"-1\",\"tv\":\"-1\",\"csrf_token\":\"\"}"

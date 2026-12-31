@@ -41,6 +41,8 @@ use net.(Response, HttpClient)
 
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
 const API = "https://u.y.qq.com/cgi-bin/musicu.fcg"
+// ★ 2026-12-28：shc 搜索接口（GET，免 QIMEI/免登录；musicu 搜索在兜底 QIMEI 被限流时返回空壳）
+const SHC_API = "https://shc.y.qq.com/soso/fcgi-bin/client_search_cp"
 const MOD_SEARCH = "music.search.SearchCgiService"
 const METH_SEARCH = "DoSearchForQQMusicMobile"
 const MOD_VKEY = "music.vkey.GetVkey"
@@ -63,6 +65,11 @@ const GUID = "1000000000"
 thread_local var cachedq36 = ""
 
 export func useragent(): string { return UA }
+
+// ★ 2026-12-28：shc 搜索 URL（new_json=1 的字段名与 musicu 的 item_song 完全一致，解析可复用）
+export func shcsearchurl(string keyword, int limit): string {
+    return SHC_API + net.buildQuery({"w": keyword, "p": "1", "n": _str(limit), "format": "json", "cr": "1", "new_json": "1"})
+}
 
 // QQ 要 Referer / Origin / JSON 体（与网易一样，属"引擎下载时也要带上"的头 ✓）
 export func headers(): Array[string] {
@@ -104,14 +111,19 @@ func comm(string ct): string {
     return "{\"ct\":" + ct + ",\"cv\":" + CV + ",\"v\":" + V + ",\"QIMEI36\":\"" + q36() + "\",\"tmeAppID\":\"qqmusic\",\"format\":\"json\",\"inCharset\":\"-utf-8\",\"outCharset\":\"-utf-8\",\"uid\":\"" + UID + "\"}"
 }
 
-// 档位表：[前缀, 扩展名, 体积字段]，**从高到低** ⇒ 取第一个有体积且非付费的 ✓
-func tiers(): Array[Array[string]] {
-    Array[Array[string]] t = []
-    t.add(["F000", "flac", "size_flac"])
-    t.add(["A000", "ape", "size_ape"])
-    t.add(["M800", "mp3", "size_320mp3"])
-    t.add(["O600", "ogg", "size_192ogg"])
-    t.add(["M500", "mp3", "size_128mp3"])
+// 档位表：**从高到低** ⇒ 取第一个有体积且非付费的 ✓（★ v30：具名结构体，不再用数组行）
+struct Tier {
+    string prefix = ""
+    string ext = ""
+    string size_field = ""
+}
+func tiers(): Array[Tier] {
+    Array[Tier] t = []
+    t.add(new Tier(prefix = "F000", ext = "flac", size_field = "size_flac"))
+    t.add(new Tier(prefix = "A000", ext = "ape", size_field = "size_ape"))
+    t.add(new Tier(prefix = "M800", ext = "mp3", size_field = "size_320mp3"))
+    t.add(new Tier(prefix = "O600", ext = "ogg", size_field = "size_192ogg"))
+    t.add(new Tier(prefix = "M500", ext = "mp3", size_field = "size_128mp3"))
     return t
 }
 
@@ -138,25 +150,87 @@ export func parseid(string songid): Array[string] {
     return out
 }
 
-// ★ 2026-12-25（封面下载）：专辑封面固定 URL（albummid 是 base64 风格串；
-//   T002R500x500 档实测约 50–160KB，存图与内嵌都够用）
-export func coverfromalbum(string albummid): string {
-    string mid = albummid.trim()
-    if mid == "" { return "" }
-    return "https://y.gtimg.cn/music/photo_new/T002R500x500M000" + mid + ".jpg"
-}
-
-// 纯 songmid（歌词接口要它 ✓）
-export func songmidof(string songid): string {
-    Array[string] parts = parseid(songid)
-    return parts[0]
-}
-
 // ==================== ① 搜索 ====================
 
-// 真发一次搜索；失败或空结果 ⇒ 空数组
-func searchonce(HttpClient client, string keyword, int limit): Array[Array[string]] {
-    Array[Array[string]] rows = []
+// ★ 2026-12-28：item_song / shc data.song.list 共用同一套解析（字段名一致）
+func rows_from_items(any items): Array[srow.SongRow] {
+    Array[srow.SongRow] rows = []
+    if not (items is Array) { return rows }
+    for items to it {
+        var s = it as Dict[string, any]
+        if s == null { continue }
+        string mid = jsons.get_str(s, "mid", "")
+        if mid == "" { continue }
+        var f = s["file"] as Dict[string, any]
+        if f == null { continue }
+        var pay = s["pay"] as Dict[string, any]
+        int paydown = 0
+        if pay != null { paydown = jsons.get_int(pay, "pay_down", 0) }
+        string artist = ""
+        var singers = s["singer"]
+        if singers is Array {
+            for singers to a {
+                var ad = a as Dict[string, any]
+                if ad == null { continue }
+                if artist != "" { artist = artist + "/" }
+                artist = artist + jsons.get_str(ad, "name", "")
+            }
+        }
+        string album = ""
+        var al = s["album"] as Dict[string, any]
+        if al != null { album = jsons.get_str(al, "name", "") }
+        string prefix = ""
+        string ext = ""
+        int sizeb = 0
+        Array[Tier] ts = tiers()
+        for ts to t {
+            if prefix != "" { continue }
+            int sz = jsons.get_int(f, t.size_field, 0)
+            if sz > 0 and paydown == 0 {
+                prefix = t.prefix
+                ext = t.ext
+                sizeb = sz
+            }
+        }
+        string sizetext = ""
+        if sizeb > 0 { sizetext = strings.fmt_size(sizeb) }
+        rows.add(new srow.SongRow(
+            id = mid + "#" + prefix,
+            name = jsons.get_str(s, "name", ""),
+            artist = artist,
+            album = album,
+            duration = _str(jsons.get_int(s, "interval", 0)),
+            ext = ext,
+            sizetext = sizetext,
+            bytes = sizeb,
+            src = "qq",
+            url = ""))
+    }
+    return rows
+}
+
+// 搜索一次：优先 shc（GET，当前实测可用）；空结果再试 musicu（带 QIMEI 的旧通路，兜底）
+func searchonce(HttpClient client, string keyword, int limit): Array[srow.SongRow] {
+    Response r0 = client.get(shcsearchurl(keyword, limit))
+    if r0.ok() {
+        var root0 = jsons.decode(r0.body) as Dict[string, any]
+        if root0 != null {
+            var data0 = root0["data"] as Dict[string, any]
+            if data0 != null {
+                var song0 = data0["song"] as Dict[string, any]
+                if song0 != null {
+                    Array[srow.SongRow] got0 = rows_from_items(song0["list"])
+                    if got0.len() > 0 { return got0 }
+                }
+            }
+        }
+    }
+    return searchonce_musicu(client, keyword, limit)
+}
+
+// musicu 旧通路（带 QIMEI36；兜底 QIMEI 被限流时返回空壳 ⇒ 由 shc 优先、这里只兜底）
+func searchonce_musicu(HttpClient client, string keyword, int limit): Array[srow.SongRow] {
+    Array[srow.SongRow] rows = []
     // ★ 2026-11-09：`query` 改用 `jsons.encode`（原先的手写 `jsonescape` 不转义换行/制表符）
     string payload = "{\"searchid\":\"" + searchid() + "\",\"query\":" + jsons.encode(keyword) + ",\"search_type\":0,\"num_per_page\":" + _str(limit) + ",\"page_num\":1,\"highlight\":1,\"grp\":1}"
     string body = "{\"comm\":" + comm("11") + ",\"" + MOD_SEARCH + "." + METH_SEARCH + "\":{\"module\":\"" + MOD_SEARCH + "\",\"method\":\"" + METH_SEARCH + "\",\"param\":" + payload + "}}"
@@ -173,106 +247,38 @@ func searchonce(HttpClient client, string keyword, int limit): Array[Array[strin
     var items = b["item_song"]
     if not (items is Array) { return rows }
 
-    for items to it {
-        var s = it as Dict[string, any]
-        if s == null { continue }
-        string mid = jsons.get_str(s, "mid", "")
-        if mid == "" { continue }
-        var f = s["file"] as Dict[string, any]
-        if f == null { continue }
-        // 付费曲（pay_down != 0）⇒ 不给大小 = 下不了（见头部 ④）
-        var pay = s["pay"] as Dict[string, any]
-        int paydown = 0
-        if pay != null { paydown = jsons.get_int(pay, "pay_down", 0) }
-
-        // 歌手：singer[] 的 name 用 "/" 连起来（与其它源同格式 ✓）
-        string artist = ""
-        var singers = s["singer"]
-        if singers is Array {
-            for singers to a {
-                var ad = a as Dict[string, any]
-                if ad == null { continue }
-                if artist != "" { artist = artist + "/" }
-                artist = artist + jsons.get_str(ad, "name", "")
-            }
-        }
-        // 专辑名 + 封面（★ 2026-12-25：item_song 的 album.mid 就是专辑封面串；
-        //   部分接口版本把它平铺在 albummid ⇒ 两处都认 ✓）
-        string album = ""
-        string albummid = ""
-        var al = s["album"] as Dict[string, any]
-        if al != null {
-            album = jsons.get_str(al, "name", "")
-            albummid = jsons.get_str(al, "mid", "")
-            if albummid == "" { albummid = jsons.get_str(al, "albummid", "") }
-        }
-        if albummid == "" { albummid = jsons.get_str(s, "albummid", "") }
-
-        // 选档：高到低取第一个有体积的（付费时 paydown != 0 ⇒ 一个都不选 ✓）
-        string prefix = ""
-        string ext = ""
-        int sizeb = 0
-        Array[Array[string]] ts = tiers()
-        for ts to t {
-            if prefix != "" { continue }
-            int sz = jsons.get_int(f, t[2], 0)
-            if sz > 0 and paydown == 0 {
-                prefix = t[0]
-                ext = t[1]
-                sizeb = sz
-            }
-        }
-        string sizetext = ""
-        if sizeb > 0 { sizetext = strings.fmt_size(sizeb) }
-
-        Array[string] row = []
-        row.add(mid + "#" + prefix)
-        row.add(jsons.get_str(s, "name", ""))
-        row.add(artist)
-        row.add(album)
-        row.add(_str(jsons.get_int(s, "interval", 0)))
-        row.add(ext)
-        row.add(sizetext)
-        row.add(_str(sizeb))
-        row.add("qq")
-        row.add("")             // 直链（第 10 项）：搜索末尾由第三方补上 —— 见头部 ⑧ / dl_engine.F_URL
-        row.add(coverfromalbum(albummid))
-        rows.add(row)
-    }
-
-    return rows
+    return rows_from_items(items)
 }
 
 // 对**一行**补第三方聚合直链（原地改 ext / 体积 / 直链）；拿不到就保持原样 ✓
 //   为什么从 searchrows 里拧出来：10 条结果要串 10~20 次请求（实测 ≈ 7 s）✗
-//   ⇒ 交给 dl_engine.probe_rows 分片**并行**跑 ✓
+//   ⇒ 交给 dl_engine.probe_rows_budget 分片**并行**跑 ✓
 //   第三方只认 **songmid**（复合 id 的前半段）✓；拿不到就保持官方结果（免费曲的 M800/M500 照旧可下 ✓）
-export func proberow(HttpClient client, Array[string] row) {
-    Array[string] tp = thirdparty.resolve(client, "qq", parseid(srow.rowid(row))[0])
+export func proberow(HttpClient client, srow.SongRow row) {
+    Array[string] tp = thirdparty.resolve(client, "qq", parseid(row.id)[0])
     if tp.len() < 3 { return }
-    string oldext = srow.rowext(row)
+    string oldext = row.ext
     string ext = tp[1]
     int tb = _int_or(tp[2], 0)
-    // ★ 2026-11-10：写入改用具名 setter（按位置写会静默串列；setter 自带越界补齐）
-    srow.setext(row, ext)
+    row.ext = ext
     if tb > 0 {
-        srow.setsizetext(row, strings.fmt_size(tb))
-        srow.setbytes(row, tb)
+        row.sizetext = strings.fmt_size(tb)
+        row.bytes = tb
     } else if oldext != ext {
         // 档位跟原列表不同、体积又探不到 ⇒ **不冒充**（宁可这行被 has_size 过滤 ✓）
-        srow.setsizetext(row, "")
-        srow.setbytes(row, 0)
+        row.sizetext = ""
+        row.bytes = 0
     }
-    srow.seturl(row, tp[0])
+    row.url = tp[0]
 }
 
 // 搜索（带重试）：公开兜底 q36 会被限流 ⇒ 偶发返回空壳
 //   ⇒ 最多 4 次、**指数退避**（300/600/1200ms）；实测"四源连着搜"时正是这种抖动 ✓
-export func searchrows(HttpClient client, string keyword, int limit): Array[Array[string]] {
+export func searchrows(HttpClient client, string keyword, int limit): Array[srow.SongRow] {
     int i = 0
     int wait = 300
     while i < 4 {
-        Array[Array[string]] rows = searchonce(client, keyword, limit)
+        Array[srow.SongRow] rows = searchonce(client, keyword, limit)
         if rows.len() > 0 { return rows }
         i = i + 1
         if i < 4 {

@@ -116,39 +116,36 @@ main() {
     check("kuwo 标度 [kuwo:0] -> 回退 1/1", sc0.a == 1 and sc0.b == 1)
     check("word_span 空串 -> isErr", parsing.parse_word_span("", sc1).isErr())
 
-    // ---- songrow：字段契约 ----
-    Array[string] full = ["id1", "歌名", "歌手", "专辑", "229", "flac", "52.8MB", "55372096", "kugou", "http://x"]
-    check("rowid", srow.rowid(full) == "id1")
-    check("rowname", srow.rowname(full) == "歌名")
-    check("rowartist", srow.rowartist(full) == "歌手")
-    check("rowext", srow.rowext(full) == "flac")
-    check("rowbytes", srow.rowbytes(full) == 55372096)
-    check("rowsrc", srow.rowsrc(full) == "kugou")
-    check("rowurl", srow.rowurl(full) == "http://x")
-    check("rowhas_size -> true", srow.rowhas_size(full))
-    check("下标常量对得上（防 songrow 与调用处脱节）",
-        full[srow.F_ID] == "id1" and full[srow.F_NAME] == "歌名" and full[srow.F_URL] == "http://x")
+    // ---- songrow（★ v29：统一为 SongRow 结构体，具名字段不再有下标串列风险）----
+    srow.SongRow full = new srow.SongRow(id = "id1", name = "歌名", artist = "歌手", album = "专辑",
+        duration = "229", ext = "flac", sizetext = "52.8MB", bytes = 55372096, src = "kugou", url = "http://x")
+    check("id", full.id == "id1")
+    check("name", full.name == "歌名")
+    check("artist", full.artist == "歌手")
+    check("ext", full.ext == "flac")
+    check("bytes", full.bytes == 55372096)
+    check("src", full.src == "kugou")
+    check("url", full.url == "http://x")
+    check("has_audio -> true", srow.has_audio(full))
 
-    // 老行（只有 8 段）⇒ 一律安全失败，不抛 ✓
-    Array[string] old = ["id2", "歌名", "歌手", "专辑", "229", "flac", "52.8MB", "55372096"]
-    check("老行 rowext 仍可读", srow.rowext(old) == "flac")
-    check("老行 rowsrc -> 空（调用方回落 kuwo）", srow.rowsrc(old) == "")
-    check("老行 rowurl -> 空（调用方现取）", srow.rowurl(old) == "")
-    check("老行 rowhas_size 仍成立", srow.rowhas_size(old))
+    // 缺省字段为空串/0（构造时不必给全）⇒ 一律安全，不抛 ✓
+    srow.SongRow old = new srow.SongRow(id = "id2", name = "歌名", artist = "歌手", album = "专辑",
+        duration = "229", ext = "flac", sizetext = "52.8MB", bytes = 55372096)
+    check("缺省 src -> 空（调用方回落 kuwo）", old.src == "")
+    check("缺省 url -> 空（调用方现取）", old.url == "")
+    check("缺省字段仍 has_audio", srow.has_audio(old))
 
-    // 没大小的行 ⇒ 不该进结果表（三音源统一口径）
-    Array[string] nosize = ["id3", "歌名", "歌手", "专辑", "229", "", "", "0", "netease", ""]
-    check("无格式 -> rowhas_size=false ", not srow.rowhas_size(nosize))
-    Array[string] nobytes = ["id4", "歌名", "歌手", "专辑", "229", "mp3", "3.2MB", "", "netease", ""]
-    check("字节数空 -> rowhas_size=false ", not srow.rowhas_size(nobytes))
+    // 没大小的行 ⇒ 不该进结果表（各音源统一口径）
+    srow.SongRow nosize = new srow.SongRow(name = "歌名", artist = "歌手")
+    check("无格式 -> has_audio=false ", not srow.has_audio(nosize))
+    srow.SongRow nobytes = new srow.SongRow(name = "歌名", artist = "歌手", ext = "mp3", sizetext = "3.2MB", bytes = 0)
+    check("字节数 0 -> has_audio=false ", not srow.has_audio(nobytes))
 
-    // 空行 ⇒ 全字段默认值（**不抛** ✓）
-    Array[string] empty = []
-    check("空行 rowname -> 空串", srow.rowname(empty) == "")
-    check("空行 rowbytes -> 0", srow.rowbytes(empty) == 0)
-    check("空行 rowhas_size -> false", not srow.rowhas_size(empty))
-    check("has_field 越界 -> false", not srow.has_field(empty, srow.F_ID))
-    check("has_field 越上界 -> false", not srow.has_field(full, 99))
+    // 默认构造（空行）⇒ 全字段默认值（**不抛** ✓）
+    srow.SongRow empty = new srow.SongRow()
+    check("空行 name -> 空串", empty.name == "")
+    check("空行 bytes -> 0", empty.bytes == 0)
+    check("空行 has_audio -> false", not srow.has_audio(empty))
 
     print("")
     if fails == 0 {

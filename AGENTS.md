@@ -5,7 +5,7 @@
 
 | 场景 | 用这个 | 不要 |
 |---|---|---|
-| 数据 | `struct` + `Array[struct]` | `Array[Array[string]]`（本站有 **189 处**，全是历史包袱）|
+| 数据 | `struct` + `Array[struct]` | `Array[Array[string]]`（旧行协议已清理，别再写回）|
 | 状态 | `enum { todo = 0 ... }` | 字符串码 `"0".."5"`（下载状态）、`if src == "..."` 链 |
 | 分支 | ≥3 个同值比较用 `switch` | 长 `if - else if` 链 |
 | 集合变换 | `.map` / `.filter` / `.reduce` | `Array[x] out = []` + `for` + `add` |
@@ -28,15 +28,15 @@ jsons.encode(obj)                    // 生成 JSON —— **不要手拼字符�
 
 ## 遗留（不要扩散）
 
-- 行协议 + `F_*` 列号常量（`dl_engine.leno` 等）—— 新表一律 `Array[struct]`
 - `insert_sorted()` 是**二分插入**（O(log n)），**不要**改成全量 `sort`（会退化成 O(n² log n)）
 - 以前手写的 `jsonescape` / `padleft` / `powmod` 都已删，别再写回来
 
 ## 自检
 
 ```powershell
-..\Leno\build\leno.exe --check xxx.leno           # 单文件
-Get-ChildItem test -Filter *.leno | % { ..\Leno\build\leno.exe $_.FullName }   # 17 个离线测试
+..\LenoLang\ide\leno\leno.exe --check musicdl_gui.leno   # 全项目静态检查
+pwsh -NoProfile -File test\run_offline_tests.ps1           # 离线测试全量
+pwsh -NoProfile -File tools\verify_offline_guard.ps1       # 离线守卫检查
 ```
 
 UI 部分需要窗口；纯逻辑（`player.leno` / `parsing.leno` / `crypto_math.leno`）刻意不 import SDL3，

@@ -1,0 +1,193 @@
+// dl_favorites.leno — 收藏列表的**纯逻辑**（读写收藏、去重合并、移除；**不 import SDL3 ⇒ 可单测 ✓**）
+//
+// 分层与 dl_history.leno 同款：本文件只回答"收藏是什么、存哪儿、怎么读怎么写"；
+//   画界面（收藏列表浮层）在 dl_fav_win.leno 里 ✓
+//
+// 存放位置（与设置 / 历史同目录、同约定，只差一个文件名 ✓）：
+//   Windows    ：%APPDATA%\LenoMusicDl\favorites.json
+//   Linux/macOS：$XDG_CONFIG_HOME（或 ~/.config）/LenoMusicDl/favorites.json
+//
+// ★ v30：内存 API 与落盘均为结构化数据 —— `FavItem { SongRow song; string added }`，
+//   JSON v2 每条收藏写为具名对象；读取仍兼容旧 v1 的 11 段数组，旧收藏文件可无缝升级。
+import dirs
+import files
+import jsons
+import times
+import "./songrow.leno" as srow
+import "./store_io.leno" as sio   // ★ 2026-12-28：原子写 / 读回退 .bak
+import "./store_paths.leno" as store_paths   // ★ 2026-12-28：配置目录单一实现
+
+// 收藏记录：歌曲本体 + 收藏时间（Unix 秒字符串，缺省 "0"）
+export struct FavItem {
+    srow.SongRow song
+    string added = "0"
+}
+
+// 收藏上限（收藏只增不减地攒着会拖慢读盘；超出丢**最旧**的 ✓）
+export const int MAX_ITEMS = 2000
+
+func app_dir(): string {
+    // ★ 2026-12-28：实现收敛到 store_paths.data_dir（4 份拷贝 → 1 份）
+    return store_paths.data_dir()
+}
+
+// 收藏文件路径（导出：测试与界面共用同一份口径 ✓）
+export func store_path(): string {
+    return dirs.join(app_dir(), "favorites.json")
+}
+
+// 去重键：同一首 = 同音源 + 同歌曲 id；id 缺失（少数源）才退回 歌名|歌手|格式 ✓
+func fav_key_song(srow.SongRow song): string {
+    if song.id != "" { return song.src + "::" + song.id }
+    return song.src + "::" + song.name + "|" + song.artist + "|" + song.ext
+}
+
+export func fav_key(FavItem it): string {
+    return fav_key_song(it.song)
+}
+
+// 旧 v1 数组记录 → FavItem（兼容历史 favorites.json ✓）
+func decode_legacy(any one0): FavItem {
+    var one = one0 as Array
+    if one == null { return null as FavItem }
+    srow.SongRow s = new srow.SongRow()
+    if one.len() > 0 { s.id = _str(one[0]) }
+    if one.len() > 1 { s.name = _str(one[1]) }
+    if one.len() > 2 { s.artist = _str(one[2]) }
+    if one.len() > 3 { s.album = _str(one[3]) }
+    if one.len() > 4 { s.duration = _str(one[4]) }
+    if one.len() > 5 { s.ext = _str(one[5]) }
+    if one.len() > 6 { s.sizetext = _str(one[6]) }
+    if one.len() > 7 { s.bytes = _int_or(_str(one[7]), 0) }
+    if one.len() > 8 { s.src = _str(one[8]) }
+    if one.len() > 9 { s.url = _str(one[9]) }
+    string added = "0"
+    if one.len() > 10 { added = _str(one[10]) }
+    if s.name == "" { return null as FavItem }
+    return new FavItem(song = s, added = added)
+}
+
+// 新 v2 对象记录 → FavItem
+func decode_object(Dict[string, any] o): FavItem {
+    srow.SongRow s = new srow.SongRow()
+    s.id = jsons.get_str(o, "id", "")
+    s.name = jsons.get_str(o, "name", "")
+    s.artist = jsons.get_str(o, "artist", "")
+    s.album = jsons.get_str(o, "album", "")
+    s.duration = jsons.get_str(o, "duration", "")
+    s.ext = jsons.get_str(o, "ext", "")
+    s.sizetext = jsons.get_str(o, "sizetext", "")
+    s.bytes = jsons.get_int(o, "bytes", 0)
+    s.src = jsons.get_str(o, "src", "")
+    s.url = jsons.get_str(o, "url", "")
+    string added = jsons.get_str(o, "added", "0")
+    if s.name == "" { return null as FavItem }
+    return new FavItem(song = s, added = added)
+}
+
+// 读全部收藏（**先收藏的在前** == 文件里的顺序 ✓）
+//   文件不存在 / 坏了 / 形状不对 ⇒ **空数组**，绝不抛 ✓
+export func load(): Array[FavItem] {
+    Array[FavItem] out = []
+    string p = store_path()
+    // ★ 2026-12-28：主文件缺失/损坏时 read_json 会回退 .bak
+    if not files.exists(p) and not files.exists(p + ".bak") { return out }
+    var d = sio.read_json(p)
+    var m = d as Dict[string, any]
+    if m == null { return out }
+    var items = jsons.get_obj(m, "items")
+    if items is Array => raw {
+        int i = 0
+        while i < raw.len() {
+            var one = raw[i]
+            var obj = one as Dict[string, any]
+            if obj != null {
+                var it = decode_object(obj)
+                if it != null { out.add(it as FavItem) }
+            } else {
+                var leg = decode_legacy(one)
+                if leg != null { out.add(leg as FavItem) }
+            }
+            i = i + 1
+        }
+    }
+    return out
+}
+
+// 收藏记录 → v2 具名对象（不再写数组行）
+func encode_fav(FavItem it): Dict[string, any] {
+    srow.SongRow s = it.song
+    Dict[string, any] d = {
+        "id": s.id,
+        "name": s.name,
+        "artist": s.artist,
+        "album": s.album,
+        "duration": s.duration,
+        "ext": s.ext,
+        "sizetext": s.sizetext,
+        "bytes": s.bytes,
+        "src": s.src,
+        "url": s.url,
+        "added": it.added
+    }
+    return d
+}
+
+// 整表写回（内部也供界面移除后用 ✓）；失败 ⇒ false（调用方自己决定怎么提示）
+export func saveall(Array[FavItem] items): bool {
+    try {
+        dirs.mkdir_p(app_dir())        // 首次运行目录可能还不存在（同 dl_settings / dl_history 的教训 ✓）
+    } catch e {
+        return false
+    }
+    Array[Dict[string, any]] records = []
+    for items to it { records.add(encode_fav(it)) }
+    // ★ 2026-12-28：原子写（.tmp → 备份 .bak → 改名）
+    return sio.write_json_atomic(store_path(), {version: 2, items: records})
+}
+
+// 合并：把搜索页勾选的 SongRow 加进收藏（**去重**：已收藏的跳过 ✓）
+//   返回新数组（不改入参）；新增的排到末尾，收藏时间 = 现在 ✓
+export func merge(Array[FavItem] items, Array[srow.SongRow] rows): Array[FavItem] {
+    Array[FavItem] out = []
+    for items to r { out.add(r) }
+    int now = times.now()
+    for rows to rr {
+        if rr.name == "" { continue }
+        string k = fav_key_song(rr)
+        bool dup = false
+        for out to e { if fav_key_song(e.song) == k { dup = true } }
+        if dup { continue }
+        out.add(new FavItem(song = rr, added = _str(now)))
+    }
+    // 超出上限 ⇒ 丢最旧的（数组前部 = 先收藏的）
+    if out.len() > MAX_ITEMS {
+        Array[FavItem] cut = []
+        int start = out.len() - MAX_ITEMS
+        int j = start
+        while j < out.len() {
+            cut.add(out[j])
+            j = j + 1
+        }
+        out = cut
+    }
+    return out
+}
+
+// 移除若干个（下标按**当前顺序**；越界忽略 ✓）—— 返回新数组
+export func remove_indices(Array[FavItem] items, Array[int] idxs): Array[FavItem] {
+    Array[FavItem] out = []
+    int i = 0
+    while i < items.len() {
+        bool kill = false
+        for idxs to k { if k == i { kill = true } }
+        if not kill { out.add(items[i]) }
+        i = i + 1
+    }
+    return out
+}
+
+// 收藏时间（Unix 秒字符串；缺 ⇒ "0"）
+export func added_at(FavItem it): string {
+    return it.added
+}

@@ -1,0 +1,112 @@
+// gui_debug_env.leno — 无头自检环境变量初始化（★ 2026-12-28：#23 大文件拆分）
+// 只在 dbg.ENABLE_DEBUG_HOOKS=true 的测试版由 main 调用；发布版常量折叠剪掉调用。
+
+import "./debug_hooks.leno" as dbgh
+import "./fs_bg_flow.leno" as fsbg
+import "./mv_flow.leno" as mvf
+use dbgh.DebugHooks
+use fsbg.FsBgController
+use mvf.MvFlow
+
+export func init_debug_env(DebugHooks d, FsBgController f, MvFlow m) {
+    var ex = _env("DEXIT")
+    if ex != null { d.exitTicks = _int(_str(ex)) }
+    var sh = _env("DSHOT")
+    if sh != null { d.shot = _str(sh) }
+    var sa = _env("DSHOT_AT")
+    if sa != null { d.shotAt = _int(_str(sa)) }
+    var au = _env("DAUTO")
+    if au != null { d.autoFrames = _int(_str(au)) }
+    var dc = _env("DPCLICK")
+    if dc != null { d.clickStep = 1 }
+    var dh = _env("DHOVER")
+    if dh != null { d.hoverTick = 2 }
+    var sq = _env("DSEARCH")
+    if sq != null { d.autoSearch = _str(sq) }
+    var cx = _env("DCTX")
+    if cx != null {
+        int cxn = _int(_str(cx))
+        if cxn > 0 { d.ctxStep = 1; d.ctxTarget = cxn }   // 2 = 搜索表空白处 / 4 = 菜单关得掉 ✓（★ 2026-12-18 榜单目标已退役）
+    }
+    var dsk = _env("DSEEK")
+    if dsk != null { if _int(_str(dsk)) > 0 { d.seekStep = 1 } }   // 进度条点击闸门（见 d.seekStep 注释 ✓）
+    var dpc2 = _env("DPLCTX")
+    if dpc2 != null { if _int(_str(dpc2)) > 0 { d.plCtxStep = 1 } }   // 歌单右击菜单（关掉再弹 ✓）
+    var dlrc = _env("DLRC")
+    if dlrc != null { if _int(_str(dlrc)) > 0 { d.lrcTick = 2 } }  // 歌词浮层（见 d.lrcTick 注释 ✓）
+    var dfs = _env("DFULL")
+    if dfs != null { if _int(_str(dfs)) > 0 { f.tick = _int(_str(dfs)) } }  // 全屏歌词（见 f.tick 注释 ✓）
+    var dfss = _env("DFSSTRESS")
+    if dfss != null { if _int(_str(dfss)) > 0 { f.stressTick = _int(_str(dfss)) } }
+    var dfsa = _env("DFSALL")
+    if dfsa != null { if _int(_str(dfsa)) > 0 { f.stressAll = true } }
+    var dlrd = _env("DLRCDRAG")
+    if dlrd != null { if _int(_str(dlrd)) > 0 { f.lrcDragTick = _int(_str(dlrd)) } }
+    var dlrdm = _env("DLRCDEMO")
+    if dlrdm != null { if _int(_str(dlrdm)) > 0 { f.lrcDemoTick = _int(_str(dlrdm)) } }
+    var dfsh = _env("DFSHIDE")
+    if dfsh != null { if _int(_str(dfsh)) > 0 { f.hideDbgTick = _int(_str(dfsh)) } }
+    var dfw = _env("DFSW")
+    if dfw != null { f.wDbg = _int(_str(dfw)) }
+    var dfh = _env("DFSH")
+    if dfh != null { f.hDbg = _int(_str(dfh)) }
+    var dfhv = _env("DFHOVER")
+    if dfhv != null { f.hoverDbg = _str(dfhv); f.hoverWait = 8 }
+    var dfck = _env("DFCLICK")
+    if dfck != null { f.clickDbg = _str(dfck); f.clickWait = f.tick + 14 }
+    var dmv = _env("DMV")
+    if dmv != null { m.selfKw = _str(dmv); m.selfWait = 20 }   // ★ 第 20 拍开始找 MV（自检用 ✓）
+var dmvdl = _env("DMVDL")
+if dmvdl != null { m.dlSelfWait = _int(_str(dmvdl)) }       // v10：到点自动点「下载 MV」自检 ✓
+    var dmp = _env("DMVPAUSE")
+    if dmp != null { m.ctrlPauseWait = _int(_str(dmp)) }
+    var dmr = _env("DMVRESUME")
+    if dmr != null { m.ctrlResumeWait = _int(_str(dmr)) }
+    var dms = _env("DMVSEEK")
+    if dms != null { m.ctrlSeekWait = _int(_str(dms)) }
+    var dmsr = _env("DMVSEEKRATIO")
+    if dmsr != null { m.ctrlSeekRatio = _float(_str(dmsr)) }
+    var dmn = _env("DMVNEXT")
+    if dmn != null { m.ctrlNextWait = _int(_str(dmn)) }
+    var dmsrc = _env("DMVSRC")
+    if dmsrc != null { m.ctrlSrcWait = _int(_str(dmsrc)) }
+    // ★ 2026-12-18：DBANGSIZE / DBANGONLY 随榜单页退役去掉 ✓
+    var db = _env("DDBL")
+    if db != null {
+        int dbn = _int(_str(db))
+        if dbn > 0 { d.dblStep = 1; d.dblTarget = dbn }   // 1 = 搜索表 ✓（原 2 = 榜单表已退役）
+    }
+    var ab = _env("DABOUT")
+    if ab != null { d.aboutTick = 3 }        // 第 3 拍开「关于」（见 d.aboutTick 注释 ✓）
+    var st2 = _env("DSETTINGS")
+    if st2 != null { d.settingsTick = 3 }    // 第 3 拍开「设置」浮层（见 d.settingsTick ✓）
+    var fv = _env("DFAV")
+    if fv != null { if _int(_str(fv)) > 0 { d.favTick = 3 } }   // 第 3 拍开「收藏列表」浮层（见 d.favTick ✓）
+    var fp2 = _env("DFPLAY")
+    if fp2 != null { if _int(_str(fp2)) > 0 { if d.favTick <= 0 { d.favTick = 3 }; d.favPlayWait = d.favTick + 8 } }
+    var mb = _env("DMSGBOX")
+    if mb != null { d.msgBoxTick = 3 }       // 第 3 拍弹浮层确认框（见 d.msgBoxTick ✓）
+    var dp = _env("DPLAY")
+    if dp != null {
+        int dpn = _int(_str(dp))
+        if dpn > 0 { d.playStep = 1; d.playMode = dpn }   // 1 = 离线版 / 2 = 联网版（见 d.playStep 注释 ✓）
+    }
+    var ddl = _env("DDL")
+    if ddl != null { d.autoDl = _str(ddl) }  // 搜索→下第 1 首→查历史（见 d.autoDl 注释 ✓）
+    var ddo = _env("DDLOPEN")
+    if ddo != null {
+        d.dlOpenCheck = true                  // 空任务开窗（见 d.dlOpenCheck 注释 ✓）
+        string mode = _str(ddo)
+        if mode == "stay" { d.dlOpenStay = true }
+        // `hist` / `histstay`：开完窗再切到「历史」页签（配 stay 用来肉眼 / 截图核对历史页布局 ✓）
+        if mode == "hist" or mode == "histstay" {
+            d.dlOpenHist = true
+            d.dlOpenStay = true
+        }
+        // `files` / `filesstay`：切到「已下载」页签（★ 2026-12-02 新页签，截图核对用 ✓）
+        if mode == "files" or mode == "filesstay" {
+            d.dlOpenFiles = true
+            d.dlOpenStay = true
+        }
+    }
+}

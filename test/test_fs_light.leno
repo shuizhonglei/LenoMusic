@@ -1,0 +1,140 @@
+// test_fs_light.leno — 三场景卡顿整改（2026-12-29）的离线契约回归
+// 不开窗、不联网：直接核对渲染轻量层与完整层的命中矩形契约、帧预算守卫与 MV 键盘 seek 通道。
+import files
+import strings
+
+int passed = 0
+int failed = 0
+
+func check(string name, bool ok) {
+    if ok {
+        passed = passed + 1
+        print("  PASS  " + name)
+    } else {
+        failed = failed + 1
+        print("  FAIL  " + name)
+    }
+}
+
+func has(string src, string needle): bool {
+    return strings.has(src, needle)
+}
+
+func section(string src, string from, string endTag): string {
+    int a = src.find(from)
+    if a < 0 { return "" }
+    int b = src.find(endTag, a + from.len())
+    if b < 0 { return src.slice(a, src.len()) }
+    return src.slice(a, b)
+}
+
+string fsRender = files.read("pb_fs_render.leno")
+string fsFull = files.read("pb_fullscreen.leno")
+string pbCore = files.read("pb_core.leno")
+string bar = files.read("player_bar.leno")
+string mvFlow = files.read("mv_flow.leno")
+string mvEmbed = files.read("mv_embed.leno")
+string gui = files.read("musicdl_gui.leno")
+string sysHide = files.read("fs_sys_hide.leno")
+
+string heavy = section(fsRender, "func draw_fs_controls(", "pri func fs_tri_c(")
+string light = section(fsRender, "pri func draw_fs_controls_light(", "func draw_fs_msg(")
+check("A1 歌曲全屏轻量层已定义", has(fsRender, "func draw_fs_song_light("))
+check("A1 draw_fs 按默认轻量层分流并保留回退开关",
+      has(fsRender, "if _env_or(\"LENO_FS_LIGHT\", \"1\") != \"0\" { self.draw_fs_song_light(r, w, h); return }"))
+check("A1 MV 轻量层分流仍在", has(fsRender, "if fsMvActive { self.draw_fs_mv_light(r, w, h); return }"))
+
+// 命中矩形契约：完整层与轻量层对进度条/三颗按钮的赋值必须逐字一致
+Array[string] hits = [
+    "fsSeekX = x0",
+    "fsSeekY = py - 16.0 * sc",
+    "fsSeekW = twd",
+    "fsSeekH = 32.0 * sc",
+    "fsPrevX = px1",
+    "fsPrevY = by2",
+    "fsPrevR = rs",
+    "fsPlayX = cxm",
+    "fsPlayY = by2",
+    "fsPlayR = rp",
+    "fsNextX = px2",
+    "fsNextY = by2",
+    "fsNextR = rs"
+]
+int i = 0
+while i < hits.len() {
+    check("A1 命中区一致：" + hits[i], has(heavy, hits[i]) and has(light, hits[i]))
+    i = i + 1
+}
+
+// A2 拖动重绘合并
+check("A2 拖动 motion 重绘合并到 10Hz", has(fsFull, "nowMs - fsSeekLastRedrawMs >= 100"))
+check("A2 字段已声明", has(bar, "int fsSeekLastRedrawMs = 0"))
+
+// A3 帧预算守卫推广到歌曲全屏
+check("A3 宿主回写帧预算", has(gui, "pbf.fsFrameBudgetMs = lastFsDrawMs"))
+check("A3 33ms 动画催帧按预算节流", has(pbCore, "if fsFrameBudgetMs <= 250 { return true }"))
+check("A3 120ms 定时器按预算节流", has(gui, "if moving and not mvCover {"))
+
+// B1 键盘 seek 已删除（P0-1 后 gEmbedded/gHwnd 不再被 worker 更新 → post_seek_keys 失效，统一走 -ss 重启）
+// B2 同步去重仍有效
+check("B1 MV seek 统一走 -ss 重启", has(mvFlow, "mvRestartAt(bar, w0, h0, target, \"MV 跳转\")"))
+check("B2 四元组未变跳过同步", has(mvFlow, "gMv.syncX == rx and gMv.syncY == ry"))
+
+// C2 未缓冲区间可视化
+check("C2 进度条标出未缓冲区间", has(fsRender, "pri func draw_fs_buffered(") and has(light, "self.draw_fs_buffered("))
+
+// ★ 2026-12-29 追加：轻量层恢复背景图、全屏重绘闸门、手型光标、按动动画
+string songLight = section(fsRender, "func draw_fs_song_light(", "pri func draw_lyrics_light(")
+check("A1 轻量层恢复背景图加载", has(songLight, "ensure_fs_bg_tex(r)") and has(songLight, "drawTextureFromTo(fsBgTex"))
+check("A3 动画催帧统一走 fs_anim_gate", has(pbCore, "func fs_anim_gate(): bool") and has(pbCore, "self.fs_anim_gate()"))
+check("A3 歌曲在播的 33ms 重绘也受闸门约束", has(pbCore, "if hoverEase > 0.0 or clickFx >= 0.0 or self.fs_anim_gate()"))
+check("光标：进度条画布改为手型", has(pbCore, "seekBar.set_cursor(SystemCursor.POINTER)"))
+check("光标：全屏按钮/进度条悬停手型", has(pbCore, "func fs_update_cursor()") and has(gui, "b.fs_update_cursor()"))
+check("按动动画：缩放函数与字段", has(pbCore, "func fs_press_scale(int id): float") and has(bar, "float fsPressAnim = 0.0"))
+check("按动动画：底部按钮与药丸已接入", has(light, "self.fs_press_scale(3)") and has(light, "self.fs_press_scale(4)") and has(light, "self.fs_press_scale(5)"))
+
+// ★ 2026-12-29 追加：歌词浮层底部可拖动进度条
+check("浮层进度条：常量与字段", has(bar, "export const float LRC_SEEK_H = 26.0") and has(bar, "bool lrcSeeking = false"))
+check("浮层进度条：绘制函数与配色", has(fsRender, "func draw_lrc_seek(") and has(fsRender, "ui.lyric_right_track_of(lrcPanelBg)"))
+check("浮层进度条：歌词区让出底部高度", has(fsRender, "bodyH = ch - pbdef.LRC_SEEK_H"))
+check("浮层进度条：画布回调已接入", has(pbCore, "lrcView.on_mouse_down(") and has(pbCore, "lrcView.on_drag(") and has(pbCore, "lrcView.on_mouse_up("))
+check("浮层进度条：拖动预览/松手 seek", has(pbCore, "func lrc_seek_begin(") and has(pbCore, "q.seek_ratio(lrcSeekRatio)"))
+check("浮层进度条：拖完不误触歌词跳句", has(pbCore, "if lrcSeekClickGuard {"))
+check("浮层进度条：悬停手型沿用 lrcView POINTER", has(pbCore, "lrcView.set_cursor(SystemCursor.POINTER)"))
+
+// ★ 2026-12-29 追加：全屏 5 秒自动隐藏
+check("自动隐藏：状态字段", has(bar, "bool fsUiHidden = false") and has(bar, "int fsLastActMs = 0"))
+check("自动隐藏：10 秒阈值与 tick", has(pbCore, "func fs_ui_tick()") and has(pbCore, "now - fsLastActMs >= 10000"))
+check("自动隐藏：事件唤醒", has(fsFull, "ev.isMouseMotion() or ev.isMouseButtonDown() or ev.isMouseButtonUp() or ev.isMouseWheel() or ev.isKeyDown()"))
+check("自动隐藏：歌曲结束/切歌唤醒", has(pbCore, "bool ended = fsPrevPlaying and not plNow and not q.is_waiting()") and has(pbCore, "trackChanged"))
+check("自动隐藏：隐藏时不画药丸与控制条", has(fsRender, "if not fsUiHidden {") and has(songLight, "self.draw_fs_pills_song_light(r, w, h)") and has(light, "self.fs_press_scale(3)"))
+check("自动隐藏：隐藏时光标强制箭头", has(pbCore, "func fs_update_cursor()") and has(pbCore, "控件隐藏期间不显示手型"))
+
+// ★ 2026-12-29 追加：隐藏鼠标指针 + 搜狗输入法状态栏/托盘图标 + 桌面图标
+check("系统隐藏：鼠标指针彻底隐藏（SDL3 + ShowCursor 计数 + SetCursor(null)）",
+      has(sysHide, "SDL3.hideCursor()") and has(sysHide, "u.ShowCursor(0) < 0") and has(sysHide, "u.SetCursor(null)"))
+check("系统隐藏：恢复鼠标指针显示计数", has(sysHide, "func show_cursor_now()") and has(sysHide, "u.ShowCursor(1) >= 0"))
+check("系统隐藏：恢复 SDL3 可见标志并重设箭头（修复复原后鼠标消失）",
+      has(sysHide, "SDL3.showCursor()") and has(sysHide, "SDL3.setSystemCursor(0)") and has(sysHide, "gCursorHidden = false"))
+check("系统隐藏：ShowCursor 计数幂等守卫（隐藏期不累积负计数）",
+      has(sysHide, "bool gCursorHidden = false") and has(sysHide, "if not gCursorHidden {")
+      and has(sysHide, "if not hide and gCursorHidden { show_cursor_now() }"))
+// ★ 2026-12-30 P0-3：移除标题兜底 —— GetWindowTextW 对别的进程窗口可能阻塞 UI 线程（MV 静音观看时卡顿来源之一）。
+//   识别改为只按进程路径（QueryFullProcessImageNameW，不依赖对方消息循环）+ 类名，标题不再读取。
+check("系统隐藏：按进程/类名识别搜狗输入法窗口（标题兜底已移除）",
+      has(sysHide, "QueryFullProcessImageNameW") and has(sysHide, "strings.has(exe, \"sogou\")")
+      and has(sysHide, "strings.has(cls, \"sogou\")"))
+check("系统隐藏：枚举并隐藏顶层搜狗窗口", has(sysHide, "u.EnumWindows(gCbTop, null)") and has(sysHide, "u.ShowWindowAsync(hwnd, SW_HIDE)"))
+check("系统隐藏：托盘通知区（搜狗输入法托盘图标）与桌面图标一并隐藏",
+      has(sysHide, "ToolbarWindow32") and has(sysHide, "SHELLDLL_DefView")
+      and has(sysHide, "SysListView32") and has(sysHide, "FolderView"))
+check("系统隐藏：幂等切换 + 低频兜底重扫 + 恢复",
+      has(sysHide, "export func set_system_hidden(bool hide)") and has(sysHide, "export func keep_system_hidden()")
+      and has(sysHide, "export func reset_system_hidden()") and has(sysHide, "u.ShowWindowAsync(h, SW_SHOWNOACTIVATE)"))
+check("系统隐藏：状态机接入（隐藏/唤醒/退出全屏/退出程序）",
+      has(pbCore, "fsys.set_system_hidden(true)") and has(pbCore, "fsys.set_system_hidden(false)")
+      and has(pbCore, "fsys.keep_cursor_hidden()") and has(fsFull, "self.fs_wake_ui()")
+      and has(fsFull, "fsys.reset_system_hidden()") and has(gui, "fsys.reset_system_hidden()"))
+
+print("\n==== " + _str(passed) + " passed, " + _str(failed) + " failed ====")
+if failed > 0 { _exit(1) }

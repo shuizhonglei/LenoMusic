@@ -1,0 +1,66 @@
+// mv_launch.leno — 定位 ffplay.exe（Windows 内嵌 MV 播放器）
+//
+// 说明：
+//   · 老的“独立 640×360 小窗”启动函数（play_in_small_window）已随 v31 移除 MV 小窗而删除
+//   · ffplay 查找顺序：环境变量 FFPLAY_PATH → 用户目录 ffmpeg\bin → 常见安装目录 → PATH
+import ffi
+import files
+import dirs
+import strings
+import Sys
+import jsons
+
+func exists_file(string p): bool {
+    if p == "" { return false }
+    try { return files.exists(p) } catch e { return false }
+}
+
+export func find_ffplay(): string {
+    string env = Sys.env("FFPLAY_PATH")
+    if exists_file(env) { return env }
+    string home = Sys.env("USERPROFILE")
+    if home != "" {
+        string c1 = dirs.join(dirs.join(dirs.join(home, "ffmpeg"), "bin"), "ffplay.exe")
+        if exists_file(c1) { return c1 }
+        string c2 = dirs.join(dirs.join(dirs.join(home, "ffmpeg-9.0.1-essentials_build"), "bin"), "ffplay.exe")
+        if exists_file(c2) { return c2 }
+    }
+    Array[string] fixed = [
+        "C:\\ffmpeg\\bin\\ffplay.exe",
+        "D:\\ffmpeg\\bin\\ffplay.exe",
+        "C:\\Program Files\\ffmpeg\\bin\\ffplay.exe"
+    ]
+    // ★ v29：不再硬编码开发机目录；按程序目录/资源目录的相邻 ffmpeg 动态探测
+    string sd = dirs.script_dir()
+    if sd != "" {
+        string p1 = dirs.join(dirs.join(dirs.join(sd, "ffmpeg"), "bin"), "ffplay.exe")
+        if exists_file(p1) { return p1 }
+        string par = dirs.dirname(sd)
+        if par != "" and par != sd {
+            string p2 = dirs.join(dirs.join(dirs.join(par, "ffmpeg"), "bin"), "ffplay.exe")
+            if exists_file(p2) { return p2 }
+        }
+    }
+    string rd = dirs.res_dir()
+    if rd != "" and rd != sd {
+        string p3 = dirs.join(dirs.join(dirs.join(rd, "ffmpeg"), "bin"), "ffplay.exe")
+        if exists_file(p3) { return p3 }
+    }
+    for fixed to p {
+        if exists_file(p) { return p }
+    }
+    try {
+        Dict r = Sys.exec("where ffplay", 4000)
+        string out = jsons.get_str(r, "out", "")
+        if out != "" {
+            Array[string] ls = strings.split(out, "\n")
+            if ls.len() > 0 {
+                string first = strings.trim(ls[0].replace("\r", ""))
+                if exists_file(first) { return first }
+            }
+        }
+    } catch e {
+        return ""
+    }
+    return ""
+}

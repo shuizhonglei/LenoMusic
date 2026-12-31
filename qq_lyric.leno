@@ -11,6 +11,7 @@ import strings
 import jsons
 import files
 import "WebNet" as net
+import "./netcfg.leno" as netcfg   // ★ 2026-12-28：TLS 策略收敛
 
 use net.(Response, HttpClient)
 
@@ -36,7 +37,7 @@ export func fetchlyric(string songid): string {
     client.setUserAgent(UA)
     client.addHeaders(["Referer: " + REFERER])
     client.setTimeout(20000)
-    client.setSSLVerify(false, false)
+    netcfg.harden(client)
     string out = ""
     try {
         string url = LYRIC + "?songmid=" + mid + "&format=json&g_tk=5381&loginUin=0&hostUin=0&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq&needNewCode=0"

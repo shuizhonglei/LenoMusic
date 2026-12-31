@@ -1,0 +1,18 @@
+// netcfg.leno — HTTP 客户端的 TLS 策略（全项目唯一允许调用 setSSLVerify 的地方）
+//
+// 历史：为兼容个别证书链不完整的接口 / CDN，原先在 13 处直接 client.setSSLVerify(false, false)，
+//   等于所有 HTTPS 请求都不校验证书（搜索结果、直链、歌词都可被中间人篡改）。
+// 现在：
+//   · 默认不再关闭校验（libcurl 默认校验服务器证书）；
+//   · 确有环境（老旧根证书 / 自签 CDN）导致证书报错时，可设环境变量 LENOMUSIC_INSECURE_TLS=1 临时全局回退；
+//   · 新增调用只走 harden()，业务代码里不要再直接写 setSSLVerify。
+import "WebNet" as net
+use net.(HttpClient)
+
+export func insecure_allowed(): bool {
+    return _env_or("LENOMUSIC_INSECURE_TLS", "") == "1"
+}
+
+export func harden(HttpClient client) {
+    if insecure_allowed() { client.setSSLVerify(false, false) }
+}

@@ -88,8 +88,8 @@ func fixed2(int nbytes, int unit, string suffix): string {
 // ==================== ① 搜索 ====================
 
 // 搜索 → 歌曲行（已批量补齐体积/格式；不可下的 ext 留空、sizeBytes=0）
-export func searchrows(HttpClient client, string keyword, int limit): Array[Array[string]] {
-    Array[Array[string]] rows = []
+export func searchrows(HttpClient client, string keyword, int limit): Array[srow.SongRow] {
+    Array[srow.SongRow] rows = []
     // ★ 2026-11-09：改用 `jsons.encode` 顶替本文件原先那份手写 `jsonescape` ——
     //   它只转义 `"` 和 `\`，**漏了换行 / 制表符 / 回车**（实测输出真实控制字符 ⇒
     //   非法 JSON，服务端会直接拒或解析出截断的串）。`jsons.encode` 全转义，
@@ -133,45 +133,32 @@ export func searchrows(HttpClient client, string keyword, int limit): Array[Arra
         int ms = jsons.get_int(d, "duration", 0)
         if ms == 0 { ms = jsons.get_int(d, "dt", 0) }
 
-        Array[string] row = []
-        row.add(sid)
-        row.add(jsons.get_str(d, "name", ""))
-        row.add(artist)
-        row.add(album)
-        row.add(_str(ms / 1000))
-        row.add("")             // ext：批量取直链后按真实格式回填
-        row.add("")             // sizeText
-        row.add("0")            // sizeBytes
-        row.add("netease")      // 音源标记 ✓
-        row.add("")             // 直链（第 10 项）：搜索末尾由第三方补上 —— 见头部 ⑥ / dl_engine.F_URL
-        rows.add(row)
+        // ext 留空：批量取直链后按真实格式回填；url 由第三方搜索末尾补上
+        rows.add(new srow.SongRow(
+            id = sid,
+            name = jsons.get_str(d, "name", ""),
+            artist = artist,
+            album = album,
+            duration = _str(ms / 1000),
+            ext = "",
+            sizetext = "",
+            bytes = 0,
+            src = "netease",
+            url = ""))
         ids.add(sid)
     }
     if rows.len() == 0 { return rows }
-
-    // ★ 2026-12-25（封面下载）：搜索接口（老 /weapi/search/get）只给专辑 picId 不给 URL ⇒
-    //   批量查一次公开详情接口（GET api/v3/song/detail?c=[{"id":…}]，免 weapi 加密）拿 picUrl；
-    //   按 id 归位（顺序不保证 ✓ 同批量取直链 ⑤），统一换 500 档（见 coverwithsize）
-    Dict[string, string] covers = batchcovers(client, ids)
-    int ci = 0
-    while ci < rows.len() {
-        Array[string] row = rows[ci]
-        string cov = getcover(covers, srow.rowid(row))
-        if cov != "" { srow.setcover(row, cov) }
-        ci = ci + 1
-    }
 
     // ---- 一次批量取直链 ⇒ 体积 / 可下性 全回来（见头部 ④⑤）----
     Dict[string, int] sizes = batchsizes(client, ids)
     int k = 0
     while k < rows.len() {
-        Array[string] row = rows[k]
-        int sz = getsize(sizes, srow.rowid(row))
+        srow.SongRow row = rows[k]
+        int sz = getsize(sizes, row.id)
         if sz > 0 {
-            // ★ 2026-11-10：写入改用具名 setter（按位置写会静默串列）
-            srow.setext(row, "mp3")                  // 未登录时服务端只给 mp3（见头部 ③）
-            srow.setsizetext(row, fmtsize(sz))
-            srow.setbytes(row, sz)
+            row.ext = "mp3"                  // 未登录时服务端只给 mp3（见头部 ③）
+            row.sizetext = fmtsize(sz)
+            row.bytes = sz
         }
         k = k + 1
     }
@@ -181,20 +168,20 @@ export func searchrows(HttpClient client, string keyword, int limit): Array[Arra
 
 // 对**一行**补第三方聚合直链（原地改 ext / 体积 / 直链）；拿不到就保持原样 ✓
 //   为什么从 searchrows 里拧出来：这一句在 10 条结果上要串 10~20 次请求（实测 ≈ 11 s）✗
-//   ⇒ 交给 dl_engine.probe_rows 分片**并行**跑（每行仍是一条独立请求，顺序无所谓 ✓）
+//   ⇒ 交给 dl_engine.probe_rows_budget 分片**并行**跑（每行仍是一条独立请求，顺序无所谓 ✓）
 //   ★ 直链**写进行里**（下标 9）：qinglvai 对游客每日只给 3 首 ⇒ 搜索已把配额用掉，
 //     下载时再取一次必然失败 ⇒ dl_engine 直接拿行里的直链下 ✓
 //   ★ 拿不到就**保持官方结果**：有 mp3 体积的行照旧可下 ⇒ 第三方全挂也不会比以前差 ✓
-export func proberow(HttpClient client, Array[string] row) {
-    Array[string] tp = thirdparty.resolve(client, "netease", srow.rowid(row))
+export func proberow(HttpClient client, srow.SongRow row) {
+    Array[string] tp = thirdparty.resolve(client, "netease", row.id)
     if tp.len() < 3 { return }
-    srow.setext(row, tp[1])                  // ext 按**直链后缀**（flac / 兜底的 mp3 ✓）
+    row.ext = tp[1]                  // ext 按**直链后缀**（flac / 兜底的 mp3 ✓）
     int tb = _int_or(tp[2], 0)
     if tb > 0 {
-        srow.setsizetext(row, fmtsize(tb))
-        srow.setbytes(row, tb)
+        row.sizetext = fmtsize(tb)
+        row.bytes = tb
     }
-    srow.seturl(row, tp[0])
+    row.url = tp[0]
 }
 
 // id → 可下体积（拿不到直链的 id 不进表 ⇒ 列表里显示空白 = 这首下不了）
@@ -221,70 +208,6 @@ func getsize(Dict[string, int] table, string key): int {
     var v = table[key]
     if v == null { return 0 }
     return _int(v)
-}
-
-// ==================== 封面（★ 2026-12-25 新增，对齐 Aria 的做法）====================
-// 网易封面 URL 统一走 `?param=<n>y<n>` 档：原图经常是 1.9MB 的 PNG（实测），
-//   请求 500 档后是 ~50–500KB（JPEG 或 PNG，按内容认 MIME 由 music_tag 处理 ✓）
-export func coverwithsize(string pic, int size): string {
-    if pic == "" { return "" }
-    int n = size
-    if n < 64 { n = 64 }
-    string base = pic
-    int q = strings.find(base, "?")
-    if q >= 0 { base = base.slice(0, q - 1) }
-    return base + "?param=" + _str(n) + "y" + _str(n)
-}
-
-func getcover(Dict[string, string] table, string key): string {
-    var v = table[key]
-    if v == null { return "" }
-    return _str(v)
-}
-
-// 批量查歌曲详情 → { id: 500 档封面 URL }
-//   ⚠ 老 weapi 搜索响应的专辑只有 picId（数字），拿不到可拼的 URL ⇒ 必须多查这一下
-//   ⚠ 顺序不保证 ⇒ 按返回的 song.id 归位 ✓
-func batchcovers(HttpClient client, Array[string] ids): Dict[string, string] {
-    Dict[string, string] out = {}
-    if ids.len() == 0 { return out }
-    string cj = "["
-    int k = 0
-    while k < ids.len() {
-        if k > 0 { cj = cj + "," }
-        cj = cj + "{\"id\":" + ids[k] + "}"
-        k = k + 1
-    }
-    cj = cj + "]"
-    // ⚠ net.buildQuery 自带前导 `?`（写成 "...?detail?" + buildQuery 会得到 `??c=` ⇒ 服务端 400 参数错误 ✗）
-    Response resp = client.get(BASE + "/api/v3/song/detail" + net.buildQuery({"c": cj}))
-    if not resp.ok() { return out }
-    var root = jsons.decode(resp.body) as Dict[string, any]
-    if root == null { return out }
-    var songs = root["songs"]
-    if not (songs is Array) { return out }
-    for songs to it {
-        var d = it as Dict[string, any]
-        if d == null { continue }
-        string sid = _str(jsons.get_int(d, "id", 0))
-        string pic = ""
-        var al = d["al"] as Dict[string, any]
-        if al != null { pic = jsons.get_str(al, "picUrl", "") }
-        if pic == "" {
-            var alb = d["album"] as Dict[string, any]
-            if alb != null { pic = jsons.get_str(alb, "picUrl", "") }
-        }
-        if sid != "0" and pic != "" { out[sid] = coverwithsize(pic, 500) }
-    }
-    return out
-}
-
-// 单首封面 URL（下载时兜底：老行没带 cover 字段就现查一次 ✓）
-export func coverurl(HttpClient client, string songid): string {
-    if songid == "" { return "" }
-    Array[string] ids = []
-    ids.add(songid)
-    return getcover(batchcovers(client, ids), songid)
 }
 
 // ==================== ② 取直链（下载时用）====================

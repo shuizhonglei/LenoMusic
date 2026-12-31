@@ -1,0 +1,821 @@
+// mv_flow.leno — MV 播放状态机与全链路流程（★ v31：移除 MV 全屏/小窗/缩小还原，新增换源）
+//
+// 职责：
+//   · MV 搜索 / 直链解析调度 / 缓存写入与失效重试（后台线程 + channel）
+//   · ffplay 播放状态机：暂停/继续（进程挂起）、拖拽跳转、上一曲/下一曲、换播放源、关闭/自然结束
+//   · MV 固定在内嵌视频框播放，窗口位置/尺寸由宿主同步
+//   · MV 后台下载
+// 所有跨回调/定时器状态收敛在模块单例 `MvFlow`；宿主通过 `mvf.state()` 取同一引用读取状态。
+import "SDL3" as SDL3
+import "Sys" as Sys
+import dirs
+import strings
+import threads
+import times
+import "./player_bar.leno" as pb
+import "./pb_core.leno" as pbcore          // ★ 2026-12-28：#23 拆分（控件/事件/播放流）
+import "./pb_playlist.leno" as pbplaylist  // ★ 2026-12-28：#23 拆分（歌单浮层）
+import "./pb_fs_render.leno" as pbfsrender // ★ 2026-12-28：#23 拆分（全屏/歌词渲染）
+import "./pb_fullscreen.leno" as pbfs      // ★ 2026-12-28：#23 拆分（全屏事件/MV）
+import "./mv_core.leno" as mvc
+import "./mv_cache.leno" as mvcache
+import "./mv_embed.leno" as mve
+import "./mv_download.leno" as mvd
+use pb.PlayerBar
+import "./common_util.leno" as util   // ★ 2026-12-28：取消令牌
+import "./timeouts.leno" as tmo        // ★ 2026-12-28：超时常量单一来源
+export struct MvFlow {
+    // 搜索 / 打开流程
+    string selfKw = ""
+    int selfWait = 0
+    bool running = false
+    Channel? ch = null
+    Thread? thread = null
+    util.CancelToken? searchTok = null   // ★ 2026-12-28：搜索线程取消令牌
+    util.CancelToken? swTok = null       // ★ 2026-12-28：换源线程取消令牌
+    int waitTicks = 0
+    string kwNow = ""
+    // 播放态与进度（墙钟推算）
+    bool playing = false
+    bool wasPlaying = false          // 开 MV 前歌曲在播吗（结束/关闭后自动接着播）
+    int pid = 0
+    float dur = 0.0
+    float posBase = 0.0
+    int startMs = 0
+    bool paused = false
+    bool pausePending = false        // 重开（seek）时原本暂停 ⇒ 新 ffplay 先嵌入/就位，再挂起
+    // ★ 2026-12-29 整改 B2：上次下发给 ffplay 的窗口四元组，未变化直接跳过跨进程调用
+    int syncX = -99999
+    int syncY = -99999
+    int syncW = -1
+    int syncH = -1
+    string title = ""
+    string artist = ""
+    string fullTitle = ""
+    string src = ""
+    string url = ""
+    string outdir = ""               // 实际输出目录（cfg.outdir 可能为空 ⇒ script_dir/downloads）
+    // 换源（后台线程找下一个备选播放源）
+    bool swRunning = false
+    Channel? swCh = null
+    Thread? swThread = null
+    int swWaitTicks = 0
+    string swKw = ""
+    Array[string] triedSrc = []      // 已经试过的播放源（当前 + 之前换源切过的）
+    // ★ 2026-12-28：被超时 / 取消替换掉的旧线程（不直接丢引用，由 reapMvOrphans 在 tick 里 join 回收）
+    Array[Thread] orphans = []
+    // MV 下载（后台线程）
+    bool dlRunning = false
+    bool dlDone = false
+    Channel? dlCh = null
+    Thread? dlThread = null
+    int dlWaitTicks = 0
+    string dlPath = ""
+    string dlForUrl = ""             // 这趟下载对应哪条直链（避免上一首下完误标到新歌）
+    // 自检控制（编译期调试开关关闭时不触发）
+    int dlSelfWait = 0
+    int ctrlPauseWait = 0
+    int ctrlResumeWait = 0
+    int ctrlSeekWait = 0
+    float ctrlSeekRatio = 0.5
+    int ctrlNextWait = 0
+    int ctrlSrcWait = 0                 // ★ 2026-12-28 v32：自检「换播放源」触发拍数
+    PlayerBar? pbar = null
+    string retryFor = ""             // 启动即失败时只自动重搜一次（防无限循环）
+}
+
+// ★ v15：MV 搜索线程入口 —— 联网查三源（最高不够 1080P 时再查 B站 KTV版），再挑画质最好的一个 ✓
+//   结果经 channel 回传 [歌名, 歌手, 来源名, 直链, 画质分, 画质标签, 时长] ✓
+func mv_worker(string kw, any ch, util.CancelToken? tok): Array[string] {
+    Array[mvc.MvCandidate] cands = mvc.find_candidates_c(kw, tok)
+    if util.is_cancelled(tok) { return [""] }
+    for cands to c {
+        print("[dmv] 候选：" + c.src + " " + c.qlabel + " | " + c.title + " - " + c.artist + "\n")
+    }
+    mvc.MvCandidate best = mvc.pick_best(cands)
+    Array[string] r = [best.title, best.artist, best.src, best.url, _str(best.quality), best.qlabel]
+    // ★ v12：顺手用 ffprobe 探一下总时长（供进度条 / 拖拽用；失败 = 0 不影响播放 ✓）
+    if util.is_cancelled(tok) { return [""] }
+    if best.url != "" {
+        float dur = mve.probe_duration(best.url)
+        r.add(_str(dur))
+        print("[dmv] 选定最优 MV：" + best.src + " " + best.qlabel + " | " + best.title + " - " + best.artist + " | 时长=" + _str(dur) + "s\n")
+    } else {
+        print("[dmv] 未匹配到 MV（已联网查网易云/酷狗/哔哩哔哩/KTV版/头条视频）\n")
+    }
+    if ch is Channel => c0 { c0.send(r) }
+    return r
+}
+
+// ★ v10：MV 下载线程入口 —— 返回写入字节数（失败 -1）经 channel 回传 ✓
+func mv_dl_worker(string url, string src, string path, any ch): int {
+    int n = mvd.download(url, src, path)
+    if ch is Channel => c { c.send(n) }
+    return n
+}
+
+func flashMv(PlayerBar? bar, string msg, int ms) {
+    if bar is PlayerBar => b {
+        b.flash_host(msg, ms)
+        b.fs_toast(msg, ms)
+    }
+    SDL3.markFrameRedraw()
+}
+
+// 发起 MV 搜索（全屏「播放 MV」/ DMV 自检 / 搜索框粘贴抖音链接共用 ✓）：不阻塞 UI，后台线程找直链 ✓
+// v31：MV 只在内嵌视频框播放；不在全屏页时先进入全屏歌词页（不再有右侧小窗模式）
+export func startMv(PlayerBar? bar, string kw) {
+    if gMv.running {
+        flashMv(bar, "正在找 MV，请稍候…", 2000)
+        return
+    }
+    if kw == "" { return }
+    gMv.kwNow = kw
+    gMv.triedSrc = []
+    // 取消上一轮还没回来的换源搜索（置令牌 + 交孤儿表回收）
+    cancelSourceSwitch()
+    // ★ v23：收藏歌曲已后台预加载 ⇒ 命中缓存直接开播 / 直接提示暂无 MV，不再联网重搜 ✓
+    if not mvc.is_douyin_link(kw) {
+        Array[mvcache.MvCacheEntry] citems = mvcache.load_all()
+        mvcache.MvCacheEntry cent = mvcache.lookup(citems, kw)
+        int cnow = _int(times.ms())
+        if cent.key != "" {
+            if mvcache.is_hit_fresh(cent, cnow) {
+                string cttl = cent.title
+                string cart = cent.artist
+                if cttl == "" {
+                    var ck = mvcache.kw_parts(kw)
+                    cttl = ck[0]
+                    cart = ck[1]
+                }
+                gMv.triedSrc.add(cent.src)
+                if bar is PlayerBar => bch {
+                    if not bch.fs_active() { bch.enter_fullscreen() }
+                    bch.set_mv_state(true)
+                }
+                print("[dmv] 预加载命中（跳过搜索）：" + kw + " | " + cent.src + " " + cent.qlabel + "\n")
+                beginMvPlayback(bar, cttl, cart, cent.src, cent.url, cent.dur, cent.qlabel, false)
+                return
+            }
+            if mvcache.is_miss_fresh(cent, cnow) {
+                if bar is PlayerBar => bcm { bcm.set_mv_state(false) }
+                flashMv(bar, "该歌曲暂无MV版本", 4500)
+                print("[dmv] 预加载命中（已确认暂无 MV，跳过搜索）：" + kw + "\n")
+                return
+            }
+        }
+    }
+    // ★ v18：一点「播放 MV」就先在全屏画面 2 里显示「MV 加载中…」，不空白/不退回歌词
+    if bar is PlayerBar => b0b {
+        if not b0b.fs_active() { b0b.enter_fullscreen() }
+        b0b.set_mv_state(true)
+    }
+    Channel ch = threads.channel(4)
+    gMv.ch = ch
+    gMv.running = true
+    gMv.waitTicks = 0
+    gMv.searchTok = util.new_cancel_token()
+    gMv.thread = threads.start(mv_worker, kw, ch, gMv.searchTok)
+    if mvc.is_douyin_link(kw) {
+        flashMv(bar, "检测到抖音分享链接，正在后台解析 MV…", 8000)
+    } else {
+        flashMv(bar, "正在找 MV：" + kw + "（网易云 → 酷狗 → 哔哩哔哩 → KTV版 → 头条视频）…", 6000)
+    }
+}
+
+// 每拍排空 MV 结果：拿到直链 ⇒ 暂停歌曲 ⇒ ffplay 后台起进程 + 子窗口嵌进全屏层（不再弹独立小窗/控制台）✓
+export func pollMvTick(PlayerBar? bar) {
+    reapMvOrphans()          // ★ 2026-12-28：先回收已停下的孤儿线程
+    mve.reap()               // ★ 2026-12-30 P0-1：回收已退出的旧窗口 worker（只 join 已停的）
+    // 先看「正在播的 MV」是否自然结束（ffplay -autoexit 播完就退出 ✓）
+    if gMv.playing {
+        if mve.is_running() {
+            // 正常播放超过 3 秒 ⇒ 允许下次启动失败时再重试一轮 ✓
+            if _int(times.ms()) - gMv.startMs > 3000 { gMv.retryFor = "" }
+        } else {
+            int elx = _int(times.ms()) - gMv.startMs
+            bool bootFail = gMv.posBase <= 1.0 and elx < 3000 and gMv.dur > 8.0 and gMv.url != ""
+                and gMv.kwNow != "" and not mvc.is_douyin_link(gMv.kwNow)
+            if bootFail and gMv.retryFor != gMv.kwNow {
+                // ★ v23：预加载缓存的直链过期/失效时 ffplay 会秒退 —— 清掉该条缓存并重新联网搜一次 ✓
+                string kwf = gMv.kwNow
+                print("[dmv] MV 启动后立即退出（直链可能过期）→ 清除缓存重搜：" + kwf + "\n")
+                finishMv(bar, false)
+                var cfix = mvcache.load_all()
+                cfix = mvcache.drop(cfix, kwf)
+                mvcache.save_all(cfix)
+                gMv.retryFor = kwf
+                startMv(bar, kwf)
+                return
+            }
+            if bootFail {
+                finishMv(bar, false)
+                flashMv(bar, "MV 播放失败（播放源可能失效），请稍后再试", 4000)
+                return
+            }
+            finishMv(bar, true)
+        }
+    }
+    if not gMv.running { return }
+    gMv.waitTicks = gMv.waitTicks + 1
+    var msg = null
+    if gMv.ch is Channel => ch {
+        var m = ch.try_receive()
+        while m != null {
+            msg = m
+            m = ch.try_receive()
+        }
+    }
+    string errstr = ""
+    if gMv.thread is Thread => t {
+        if t.state() == "error" { errstr = t.error() }
+    }
+    if msg == null and errstr == "" and gMv.waitTicks <= tmo.MV_SEARCH_TICKS { return }
+    gMv.running = false
+    util.cancel_token(gMv.searchTok)   // ★ 2026-12-28：超时后通知后台线程尽快退出
+    parkOrphan(gMv.thread)          // ★ 2026-12-28：不直接丢引用，交孤儿表由 tick 回收
+    gMv.thread = null
+    gMv.ch = null
+    reapMvOrphans()
+    if msg is Array => a {
+        if a.len() >= 4 and _str(a[3]) != "" {
+            string ttl = _str(a[0])
+            string art = _str(a[1])
+            string src = _str(a[2])
+            string url = _str(a[3])
+            float dur0 = 0.0
+            string qlab = ""
+            if a.len() >= 6 { qlab = _str(a[5]) }
+            if a.len() >= 7 { dur0 = _float(a[6]) }
+            eif a.len() >= 5 { dur0 = _float(a[4]) }
+            // ★ v23：实时搜索结果也写进 MV 缓存（下次点击/预加载直接复用 ✓）
+            if gMv.kwNow != "" and not mvc.is_douyin_link(gMv.kwNow) {
+                string qnum = ""
+                if a.len() >= 5 { qnum = _str(a[4]) }
+                var cnow2 = mvcache.load_all()
+                cnow2 = mvcache.put(cnow2, gMv.kwNow, ttl, art, src, qnum, qlab, dur0, url, _int(times.ms()))
+                mvcache.save_all(cnow2)
+            }
+            gMv.triedSrc = []
+            gMv.triedSrc.add(src)
+            beginMvPlayback(bar, ttl, art, src, url, dur0, qlab, false)
+        } else {
+            if gMv.kwNow != "" and not mvc.is_douyin_link(gMv.kwNow) {
+                var cnow3 = mvcache.load_all()
+                cnow3 = mvcache.put_miss(cnow3, gMv.kwNow, _int(times.ms()))
+                mvcache.save_all(cnow3)
+            }
+            gMv.triedSrc = []
+            if bar is PlayerBar => b1 { b1.set_mv_state(false) }
+            flashMv(bar, "该歌曲暂无MV版本", 4500)
+            print("[dmv] 该歌曲暂无MV版本：" + gMv.kwNow + "（已试网易云/酷狗/哔哩哔哩/KTV版/头条视频）\n")
+        }
+    } else {
+        string why = "搜索超时"
+        if errstr != "" { why = errstr }
+        gMv.triedSrc = []
+        if bar is PlayerBar => b2 { b2.set_mv_state(false) }
+        flashMv(bar, "找 MV 失败：" + why, 4000)
+        print("[dmv] 失败：" + why + "\n")
+    }
+}
+
+// ★ v10：拿到 MV 直链后的真正开播 —— 暂停歌曲、切播放条 MV 状态、ffplay 后台启动（无控制台）✓
+//   之后由 33ms 定时器 syncMvWindow() 把 ffplay 窗口嵌进全屏覆盖层的视频框里 ✓
+//   switching=true 表示“换源”：歌曲已经因当前 MV 暂停，不要覆盖 wasPlaying
+func beginMvPlayback(PlayerBar? bar, string title, string artist, string src, string url, float dur0, string quality, bool switching) {
+    gMv.title = title
+    gMv.artist = artist
+    gMv.src = src
+    gMv.url = url
+    string full = title
+    if artist != "" and not strings.has(title, artist) { full = title + " - " + artist }
+    gMv.fullTitle = full
+    gMv.dlDone = false
+    gMv.dlRunning = false
+    bool pausedMv = false
+    int w0 = 960
+    int h0 = 540
+    if bar is PlayerBar => b {
+        if not switching {
+            pausedMv = b.pause_for_mv()
+            gMv.wasPlaying = pausedMv
+        }
+        b.set_mv_state(true)
+        b.set_mv_dl_state(0, "")
+        var[int, int](tw0, th0) = b.fs_mv_target_size()
+        if tw0 >= 320 and th0 >= 180 {
+            w0 = tw0
+            h0 = th0
+        }
+    }
+    gMv.dur = dur0
+    gMv.posBase = 0.0
+    gMv.startMs = _int(times.ms())
+    gMv.paused = false
+    gMv.pausePending = false
+    SDL3.markFrameRedraw()
+    // ★ 2026-12-28：MV 音量跟随应用音量（旧逻辑 ffplay 硬编码 -volume 65）
+    int mvVol = 65
+    if bar is PlayerBar => bv { mvVol = bv.volume_pct() }
+    int pid = mve.begin(url, "LenoMusic MV · " + full, w0, h0, 0.0, mvVol)
+    if pid > 0 {
+        gMv.pid = pid
+        gMv.playing = true
+        gMv.syncX = -99999
+        gMv.syncY = -99999
+        gMv.syncW = -1
+        gMv.syncH = -1
+        pushMvProgress(bar, true)
+        string qsuf = ""
+        if quality != "" { qsuf = " · " + quality }
+        string pmsg = ""
+        if not switching and pausedMv { pmsg = " · 歌曲已暂停" }
+        flashMv(bar, "MV 在窗口内播放：" + full + "（" + src + qsuf + "）" + pmsg, 6000)
+        print("[dmv] 播放来源=" + src + " 画质=" + quality + " 曲=" + full + " 直链长度=" + _str(url.len()) + " 内嵌 pid=" + _str(pid) + " 时长=" + _str(gMv.dur) + "\n")
+    } else {
+        if bar is PlayerBar => b { b.set_mv_state(false) }
+        string why = mve.last_error()
+        bool ok2 = Sys.openWith(url)
+        if ok2 { flashMv(bar, "内嵌播放失败（" + why + "），已用浏览器打开 MV（" + src + "）", 6000) }
+        else { flashMv(bar, "打开 MV 失败：" + why, 5000) }
+        print("[dmv] 内嵌启动失败：" + why + "\n")
+    }
+}
+
+// ★ v12：MV 播放进度 / 暂停继续 / 拖拽跳转 / 上下一曲
+func fmtMvTime(float sec): string {
+    int s = _int(sec)
+    if s < 0 { s = 0 }
+    int hh = s / 3600
+    int mm = (s % 3600) / 60
+    int ss = s % 60
+    string mstr = _str(mm)
+    if mm < 10 { mstr = "0" + mstr }
+    string sstr = _str(ss)
+    if ss < 10 { sstr = "0" + sstr }
+    if hh > 0 {
+        string hstr = _str(hh) + ":"
+        return hstr + mstr + ":" + sstr
+    }
+    return _str(mm) + ":" + sstr
+}
+
+export func mvCurrentPos(): float {
+    if gMv.paused { return gMv.posBase }
+    int el = _int(times.ms()) - gMv.startMs
+    if el < 0 { el = 0 }
+    float p = gMv.posBase + _float(el) / 1000.0
+    if gMv.dur > 0.5 and p > gMv.dur { p = gMv.dur }
+    if p < 0.0 { p = 0.0 }
+    return p
+}
+
+export func pushMvProgress(PlayerBar? bar, bool force) {
+    if not gMv.playing { return }
+    if bar is PlayerBar => b {
+        b.set_mv_progress(mvCurrentPos(), gMv.dur, not gMv.paused)
+    }
+}
+
+// 点 MV 控制条中间的暂停 / 继续
+export func mvPauseAction(PlayerBar? bar) {
+    if not gMv.playing { return }
+    if gMv.paused {
+        if gMv.pausePending {
+            // ★ v27：重开后的“待挂起”还没真正挂起 ⇒ 用户点继续：直接取消挂起，保持新进程继续播
+            gMv.paused = false
+            gMv.pausePending = false
+            gMv.startMs = _int(times.ms())
+            flashMv(bar, "继续播放 MV", 1800)
+            print("[dmv] MV 继续（取消待挂起）pos=" + _str(gMv.posBase) + "\n")
+        } eif mve.set_paused(false) {
+            gMv.paused = false
+            gMv.startMs = _int(times.ms())
+            flashMv(bar, "继续播放 MV", 1800)
+            print("[dmv] MV 继续 pos=" + _str(gMv.posBase) + "\n")
+        }
+    } else {
+        float p = mvCurrentPos()
+        if mve.set_paused(true) {
+            gMv.posBase = p
+            gMv.paused = true
+            gMv.pausePending = false
+            flashMv(bar, "MV 已暂停", 1800)
+            print("[dmv] MV 暂停 pos=" + _str(p) + "\n")
+        }
+    }
+    pushMvProgress(bar, true)
+    SDL3.markFrameRedraw()
+}
+
+// ★ v27：统一的重开函数（seek 用）—— 记住当前位置和暂停态，结束旧 ffplay（只杀进程，不跨进程摆弄窗口），按 -ss 重开；
+//   若原本暂停：新进程先照常运行到嵌入就位后，由 syncMvWindow 再挂起（避免刚启动就被冻结 ⇒ 窗口一直不出来/黑屏）
+func mvRestartAt(PlayerBar? bar, int w0, int h0, float target, string tag) {
+    if not gMv.playing or gMv.url == "" { return }
+    if target < 0.0 { target = 0.0 }
+    bool wasPaused = gMv.paused
+    int mvVol = 65
+    if bar is PlayerBar => bv2 { mvVol = bv2.volume_pct() }
+    int pid = mve.begin(gMv.url, "LenoMusic MV · " + gMv.fullTitle, w0, h0, target, mvVol)
+    if pid > 0 {
+        gMv.pid = pid
+        gMv.syncX = -99999
+        gMv.syncY = -99999
+        gMv.syncW = -1
+        gMv.syncH = -1
+        gMv.posBase = target
+        gMv.startMs = _int(times.ms())
+        gMv.paused = wasPaused
+        gMv.pausePending = wasPaused
+        pushMvProgress(bar, true)
+        print("[dmv] " + tag + " w=" + _str(w0) + " h=" + _str(h0) + " pos=" + _str(target) + " 暂停=" + _str(wasPaused) + "\n")
+    } else {
+        string why = mve.last_error()
+        print("[dmv] " + tag + " 失败：" + why + "\n")
+        flashMv(bar, "MV 重开失败：" + why, 3500)
+        finishMv(bar, false)
+    }
+    SDL3.markFrameRedraw()
+}
+
+// 拖 MV 进度条松手：ffplay 没有外部 seek 接口 ⇒ 结束旧进程、以 -ss 目标秒数重启并重新内嵌 ✓
+export func mvSeekAction(PlayerBar? bar, float ratio) {
+    if not gMv.playing or gMv.url == "" { return }
+    if gMv.dur <= 0.5 {
+        flashMv(bar, "时长还没探测到，暂时不能拖动进度条", 2500)
+        return
+    }
+    if ratio < 0.0 { ratio = 0.0 }
+    if ratio > 1.0 { ratio = 1.0 }
+    float target = gMv.dur * ratio
+    if target > gMv.dur - 1.0 { target = gMv.dur - 1.0 }
+    if target < 0.0 { target = 0.0 }
+    int w0 = 960
+    int h0 = 540
+    if bar is PlayerBar => b {
+        var[int, int](tw0, th0) = b.fs_mv_target_size()
+        if tw0 >= 320 and th0 >= 180 { w0 = tw0; h0 = th0 }
+    }
+    mvRestartAt(bar, w0, h0, target, "MV 跳转")
+    flashMv(bar, "MV 已跳到 " + fmtMvTime(target), 1800)
+    SDL3.markFrameRedraw()
+}
+
+// 点 MV 控制条的上一曲 / 下一曲：结束当前 MV → 播放器切歌（新歌先播着）→ 自动搜新歌的 MV
+export func mvTrackAction(PlayerBar? bar, int dir) {
+    if not gMv.playing { return }
+    cancelSourceSwitch()
+    mve.stop()
+    gMv.playing = false
+    gMv.pid = 0
+    gMv.paused = false
+    gMv.pausePending = false
+    gMv.dur = 0.0
+    gMv.posBase = 0.0
+    gMv.wasPlaying = false
+    gMv.triedSrc = []
+    if bar is PlayerBar => b { b.set_mv_state(false) }
+    SDL3.markFrameRedraw()
+    string kw = ""
+    if bar is PlayerBar => b { kw = b.mv_step_track(dir) }
+    print("[dmv] MV 切歌 dir=" + _str(dir) + " 新歌=" + kw + "\n")
+    if kw != "" {
+        startMv(bar, kw)
+    } else {
+        flashMv(bar, "没有可切换的歌曲", 2500)
+    }
+}
+
+// 33ms 定时器调用：把 ffplay 的窗口变成主窗口的子窗口、摆在歌词区的 16:9 视频框里 ✓
+// ★ 2026-12-30 P0-1：跨进程窗口操作已移到 mv_embed 后台 worker 线程。这里只投递布局命令（立即返回），
+//   并轮询 worker 的"已嵌入"回传，用于"暂停态 seek 重开后嵌入就位再挂起"的 pausePending 语义。
+//   不再在 UI 线程上 EnumWindows / SetParent / SetWindowPos，静默期降频补丁一并移除（P0-8）。
+export func syncMvWindow(PlayerBar? bar) {
+    if not gMv.playing { return }
+    if gMv.paused and not gMv.pausePending { return }
+    if bar is PlayerBar => b {
+        if not b.fs_active() or not b.fs_mv_active() { return }
+        var[int, int, int, int](rx, ry, rw, rh) = b.fs_mv_rect()
+        if rw < 160 or rh < 90 { return }
+        // 四元组未变直接跳过（mv_embed.sync 内部也去重，这里再挡一道，避免每拍空投命令）
+        if gMv.syncX == rx and gMv.syncY == ry and gMv.syncW == rw and gMv.syncH == rh { return }
+        mve.sync(rx, ry, rw, rh)
+        gMv.syncX = rx
+        gMv.syncY = ry
+        gMv.syncW = rw
+        gMv.syncH = rh
+        // ★ P0-1：worker 嵌入完成会回传 "attached"，据此恢复暂停态（不依赖 sync 返回值）
+        if gMv.paused and gMv.pausePending and mve.drain_attached() {
+            if mve.set_paused(true) {
+                gMv.pausePending = false
+                print("[dmv] 重开后保持暂停\n")
+            }
+        }
+    }
+}
+
+// ==================== ★ v31：换一个播放源 ====================
+func cancelSourceSwitch() {
+    gMv.swRunning = false
+    util.cancel_token(gMv.swTok)
+    parkOrphan(gMv.swThread)
+    gMv.swThread = null
+    gMv.swCh = null
+    gMv.swKw = ""
+    gMv.swWaitTicks = 0
+    reapMvOrphans()
+}
+
+func mvSrcTried(string src): bool {
+    int i = 0
+    while i < gMv.triedSrc.len() {
+        if gMv.triedSrc[i] == src { return true }
+        i = i + 1
+    }
+    return false
+}
+
+func markAllSourcesTried() {
+    Array[string] all = ["网易云音乐", "酷狗", "哔哩哔哩", "哔哩哔哩 KTV版", "头条视频", "抖音"]
+    for all to s {
+        if not mvSrcTried(s) { gMv.triedSrc.add(s) }
+    }
+}
+
+// 换源线程：联网查下一个尚未试过的备选播放源（返回 7 项数组，没有则返回只有空串的数组）
+func mv_next_worker(string kw, Array[string] tried, any ch, util.CancelToken? tok): Array[string] {
+    mvc.MvCandidate c = mvc.find_next_candidate_c(kw, tried, tok)
+    if util.is_cancelled(tok) { return [""] }
+    Array[string] r = [""]
+    if c.url != "" {
+        float dur = mve.probe_duration(c.url)
+        r = [c.title, c.artist, c.src, c.url, _str(c.quality), c.qlabel, _str(dur)]
+        print("[dmv] 换源候选：" + c.src + " " + c.qlabel + " | " + c.title + " - " + c.artist + " | 时长=" + _str(dur) + "s\n")
+    } else {
+        print("[dmv] 换源：没有更多可用播放源\n")
+    }
+    if ch is Channel => c0 { c0.send(r) }
+    return r
+}
+
+// 点 MV 控制条「换源」：后台查下一个备选播放源，查到就切换播放；当前 MV 在查找期间继续播
+export func nextMvSource(PlayerBar? bar) {
+    if not gMv.playing or gMv.url == "" {
+        if gMv.running { flashMv(bar, "MV 加载中，请稍候再换源", 2500) }
+        else { flashMv(bar, "当前没有正在播放的 MV", 2000) }
+        return
+    }
+    if gMv.swRunning {
+        flashMv(bar, "正在查找下一个播放源，请稍候…", 2000)
+        return
+    }
+    string kw = gMv.kwNow
+    if kw == "" {
+        kw = gMv.title
+        if gMv.artist != "" { kw = kw + " " + gMv.artist }
+    }
+    if kw == "" { flashMv(bar, "缺少歌名，无法换源", 2500); return }
+    if mvc.is_douyin_link(kw) {
+        flashMv(bar, "该分享链接没有更多备选播放源", 3500)
+        return
+    }
+    if gMv.src != "" and not mvSrcTried(gMv.src) { gMv.triedSrc.add(gMv.src) }
+    Channel ch = threads.channel(4)
+    gMv.swCh = ch
+    gMv.swRunning = true
+    gMv.swWaitTicks = 0
+    gMv.swKw = kw
+    Array[string] triedCopy = []
+    int i = 0
+    while i < gMv.triedSrc.len() {
+        triedCopy.add(gMv.triedSrc[i])
+        i = i + 1
+    }
+    gMv.swTok = util.new_cancel_token()
+    gMv.swThread = threads.start(mv_next_worker, kw, triedCopy, ch, gMv.swTok)
+    flashMv(bar, "正在查找下一个播放源…", 4000)
+    SDL3.markFrameRedraw()
+    print("[dmv] 换源开始：" + kw + " 已试=" + _str(gMv.triedSrc.len()) + "\n")
+}
+
+// 120ms 定时器调用：排空换源线程结果
+export func pollMvSourceTick(PlayerBar? bar) {
+    if not gMv.swRunning { return }
+    gMv.swWaitTicks = gMv.swWaitTicks + 1
+    var msg = null
+    if gMv.swCh is Channel => ch {
+        var m = ch.try_receive()
+        while m != null {
+            msg = m
+            m = ch.try_receive()
+        }
+    }
+    string errstr = ""
+    if gMv.swThread is Thread => t {
+        if t.state() == "error" { errstr = t.error() }
+    }
+    if msg == null and errstr == "" and gMv.swWaitTicks <= tmo.MV_SOURCE_TICKS { return }
+    cancelSourceSwitch()
+    bool got = false
+    if msg is Array => a {
+        if a.len() >= 4 and _str(a[3]) != "" {
+            got = true
+            string ttl = _str(a[0])
+            string art = _str(a[1])
+            string src = _str(a[2])
+            string url = _str(a[3])
+            float dur0 = 0.0
+            string qlab = ""
+            if a.len() >= 6 { qlab = _str(a[5]) }
+            if a.len() >= 7 { dur0 = _float(a[6]) }
+            eif a.len() >= 5 { dur0 = _float(a[4]) }
+            if not mvSrcTried(src) { gMv.triedSrc.add(src) }
+            beginMvPlayback(bar, ttl, art, src, url, dur0, qlab, true)
+            string qsuf = ""
+            if qlab != "" { qsuf = " · " + qlab }
+            flashMv(bar, "已切换播放源：" + src + qsuf + "（" + gMv.fullTitle + "）", 5000)
+            print("[dmv] 换源成功 → " + src + " " + qlab + "\n")
+            SDL3.markFrameRedraw()
+        }
+    }
+    if not got {
+        markAllSourcesTried()
+        string why = "没有更多可用播放源"
+        if errstr != "" { why = "换源失败：" + errstr }
+        if msg == null and errstr == "" { why = "换源超时，没有找到可用播放源" }
+        flashMv(bar, why, 4000)
+        print("[dmv] 换源结束：" + why + "\n")
+        SDL3.markFrameRedraw()
+    }
+}
+// ★ v11：MV 结束/关闭后恢复之前被暂停的歌曲（原本就没在播 ⇒ 不动 ✓）
+func resumeSongAfterMv(PlayerBar? bar): bool {
+    if not gMv.wasPlaying { return false }
+    gMv.wasPlaying = false
+    if bar is PlayerBar => b {
+        bool did = b.resume_after_mv()
+        if did { print("[dmv] 已继续播放歌曲\n") }
+        return did
+    }
+    return false
+}
+
+// 结束 MV（自然播完 / 出错 / 用户关闭共用）：停进程、撤视频框、恢复歌词界面 ✓
+func finishMv(PlayerBar? bar, bool natural) {
+    cancelSourceSwitch()
+    mve.stop()
+    gMv.playing = false
+    gMv.pid = 0
+    gMv.paused = false
+    gMv.pausePending = false
+    gMv.dur = 0.0
+    gMv.posBase = 0.0
+    gMv.triedSrc = []
+    if bar is PlayerBar => b { b.set_mv_state(false) }
+    bool resumed = resumeSongAfterMv(bar)
+    if natural {
+        flashMv(bar, if resumed then "MV 播放结束，继续播放歌曲" else "MV 播放结束", 3500)
+        print("[dmv] MV 自然结束" + (if resumed then "（已继续播放歌曲）" else "") + "\n")
+    }
+    SDL3.markFrameRedraw()
+}
+
+export func closeMvByUser(PlayerBar? bar) {
+    // ★ v18：MV 还在"加载中/搜源中"没有 ffplay 进程 ⇒ 取消搜索、关掉加载画面
+    if gMv.running and not gMv.playing {
+        gMv.running = false
+        util.cancel_token(gMv.searchTok)
+        parkOrphan(gMv.thread)
+        gMv.thread = null
+        gMv.ch = null
+        gMv.waitTicks = 0
+        gMv.triedSrc = []
+        cancelSourceSwitch()
+        if bar is PlayerBar => b0 { b0.set_mv_state(false) }
+        flashMv(bar, "已取消搜索 MV", 2000)
+        SDL3.markFrameRedraw()
+        print("[dmv] 用户取消搜索 MV\n")
+        return
+    }
+    bool was = gMv.playing
+    cancelSourceSwitch()
+    mve.stop()
+    gMv.playing = false
+    gMv.pid = 0
+    gMv.paused = false
+    gMv.pausePending = false
+    gMv.dur = 0.0
+    gMv.posBase = 0.0
+    gMv.retryFor = ""
+    gMv.triedSrc = []
+    if bar is PlayerBar => b { b.set_mv_state(false) }
+    bool resumed = resumeSongAfterMv(bar)
+    if was {
+        flashMv(bar, if resumed then "已关闭 MV，继续播放歌曲" else "已关闭 MV，回到歌词", 2500)
+    }
+    SDL3.markFrameRedraw()
+    print("[dmv] 用户关闭 MV" + (if resumed then "（已继续播放歌曲）" else "") + "\n")
+}
+// 点右上「下载 MV」：后台线程下载（不阻塞 MV 播放）✓
+export func startMvDownload(PlayerBar? bar) {
+    if not gMv.playing or gMv.url == "" { return }
+    if gMv.dlRunning {
+        flashMv(bar, "上一个 MV 还在下载中，请稍候…", 3000)
+        return
+    }
+    if gMv.dlDone {
+        if bar is PlayerBar => b { b.set_mv_dl_state(2, "MV 已下载：" + gMv.dlPath) }
+        flashMv(bar, "MV 已经下载过了：" + gMv.dlPath, 4000)
+        return
+    }
+    string dir = gMv.outdir
+    if dir == "" { dir = dirs.join(dirs.script_dir(), "downloads") }
+    string path = mvd.target_path(dir, gMv.title, gMv.artist, gMv.url)
+    gMv.dlPath = path
+    gMv.dlForUrl = gMv.url
+    Channel ch = threads.channel(2)
+    gMv.dlCh = ch
+    gMv.dlRunning = true
+    gMv.dlWaitTicks = 0
+    gMv.dlThread = threads.start(mv_dl_worker, gMv.url, gMv.src, path, ch)
+    if bar is PlayerBar => b { b.set_mv_dl_state(1, "MV 后台下载中：" + gMv.fullTitle + " …") }
+    flashMv(bar, "MV 后台下载中（可继续看 MV）…", 6000)
+    SDL3.markFrameRedraw()
+    print("[dmv-dl] 开始 " + path + "\n")
+}
+
+export func pollMvDlTick(PlayerBar? bar) {
+    if not gMv.dlRunning { return }
+    gMv.dlWaitTicks = gMv.dlWaitTicks + 1
+    var msg = null
+    if gMv.dlCh is Channel => ch {
+        var m = ch.try_receive()
+        while m != null {
+            msg = m
+            m = ch.try_receive()
+        }
+    }
+    string errstr = ""
+    if gMv.dlThread is Thread => t {
+        if t.state() == "error" { errstr = t.error() }
+    }
+    if msg == null and errstr == "" and gMv.dlWaitTicks <= 5000 { return }
+    gMv.dlRunning = false
+    parkOrphan(gMv.dlThread)
+    gMv.dlThread = null
+    gMv.dlCh = null
+    reapMvOrphans()
+    if msg != null {
+        int got = _int(msg)
+        if got >= 4000 {
+            bool sameMv = gMv.playing and gMv.dlForUrl == gMv.url
+            if sameMv {
+                gMv.dlDone = true
+                if bar is PlayerBar => b { b.set_mv_dl_state(2, "MV 已下载：" + gMv.dlPath) }
+            }
+            flashMv(bar, "MV 下载完成：" + gMv.dlPath, 7000)
+            print("[dmv-dl] 完成 字节=" + _str(got) + " 路径=" + gMv.dlPath + "\n")
+        } else {
+            if gMv.playing and gMv.dlForUrl == gMv.url {
+                if bar is PlayerBar => b { b.set_mv_dl_state(3, "MV 下载失败，可点「重试下载」") }
+            }
+            flashMv(bar, "MV 下载失败（点右上「重试下载」再试一次）", 6000)
+            print("[dmv-dl] 失败 返回=" + _str(got) + " 路径=" + gMv.dlPath + "\n")
+        }
+    } else {
+        if gMv.playing and gMv.dlForUrl == gMv.url {
+            if bar is PlayerBar => b { b.set_mv_dl_state(3, "MV 下载失败，可点「重试下载」") }
+        }
+        flashMv(bar, "MV 下载失败：" + errstr, 6000)
+        print("[dmv-dl] 失败 错误=" + errstr + "\n")
+    }
+}
+// 模块单例：跨回调/定时器共享同一份 MV 状态
+MvFlow gMv = new MvFlow()
+
+// ★ 2026-12-28：孤儿线程回收 —— 旧逻辑超时 / 取消时直接 thread=null（不 join），
+//   线程句柄无人回收；现在先把引用放进孤儿表，等线程停下后统一 join。
+func parkOrphan(Thread? t) {
+    if t is Thread => ot { gMv.orphans.add(ot) }
+}
+
+func reapMvOrphans() {
+    if gMv.orphans.len() == 0 { return }
+    Array[Thread] keep = []
+    for gMv.orphans to t {
+        if t is Thread {
+            if t.state() == "running" {
+                keep.add(t)
+            } else {
+                try { t.join() } catch e { util.ignore(e, "mv orphan join") }
+            }
+        }
+    }
+    gMv.orphans = keep
+}
+
+// 宿主取状态引用（结构体为引用语义，读写字段与旧全局变量一致）
+export func state(): MvFlow {
+    return gMv
+}

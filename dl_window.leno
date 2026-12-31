@@ -33,20 +33,30 @@ import times
 import "./dl_engine.leno" as eng
 import "./songrow.leno" as srow          // ★ 2026-11-09 P1：下载任务改用 srow.SongRow
 import "./dl_history.leno" as hist       // 下载历史（纯逻辑模块 ✓ 见它的文件头）
+import "./ui_theme.leno" as ui
+import "./common_util.leno" as util   // ★ 2026-12-28：hasflag 单一实现
+import "./ui_theme.leno" as ui          // ★ v24：深空极光按钮样式
 
 // SongRow 的显示名（与 `eng.songlabel` 同一口径：`歌名 - 歌手`）。
 //   为什么不在 eng 里改成 SongRow 版本：`songlabel` 还有 12 个**搜索侧**调用点，
 //   那边拿的还是行；这里只是本地小工具，不新增跨模块 API。
 func lbl(srow.SongRow r): string { return r.name + " - " + r.artist }
-use SDL3.(Event, Renderer, Window, TitleBar, Label, Button, Table, ProgressBar, VBox, HBox, TabControl, Scancode)
 
-// flags 里有没有某项（与主界面、引擎层的同名私有函数各管各的，不跨模块 ✓）
-func hasflag(Array[string] flags, string name): bool {
-    for flags to f {
-        if f == name { return true }
-    }
-    return false
+// 已下载文件行（★ v30：具名结构体，不再用 [文件名,大小,时间] 数组行）
+export struct FileRow {
+    string name = ""
+    string size = ""
+    string mtime = ""
 }
+// 下载任务表显示行（与任务表 5 列一一对应）
+struct TaskRow {
+    string name = ""
+    string ext = ""
+    string size = ""
+    string progress = ""
+    string status = ""
+}
+use SDL3.(Event, Renderer, Window, TitleBar, Label, Button, Table, ProgressBar, VBox, HBox, TabControl, Scancode)
 
 // 任务行的进度百分比（**纯逻辑** ⇒ 离线可测 ✓ 见 test/test_dl_window_open.leno）
 //   · 状态已含"完成" ⇒ **一定 100**（★ 2026-10-18：列表里的「大小」与实际文件长度可能不同，
@@ -163,12 +173,12 @@ export struct DlWindow {
     //   `histLbl`   = 计数/提示行
     Table histTable
     Label histLbl
-    Array[Array[string]] histItems = []
+    Array[hist.HistoryItem] histItems = []
     // ★ 2026-12-02：「已下载」页签（用户反馈：不开资源管理器也能管理已下载的歌）
     //   直接扫输出目录里的成品音频；右键复制 / 定位 / 删除（同名 .lrc 一起删）
     Table filesTable
     Label filesLbl
-    Array[Array[string]] fileRows = []       // [文件名, 大小文本, 修改时间]（与 filePaths 同序 ✓）
+    Array[FileRow] fileRows = []             // 具名显示行（与 filePaths 同序 ✓）
     Array[string] filePaths = []             // 右键按 `source_row` 取真实路径 ✓
     // 每条任务的**落盘路径**（`start` 消息里带着 ✓ 缓存下来 ⇒ 失败/取消也能记下"半截文件在哪"）
     Array[string] paths = []
@@ -203,8 +213,23 @@ export struct DlWindow {
     func is_busy(): bool { return started and not finished }
     func is_idle(): bool { return open and not is_busy() }
 
+    // 程序化开始（无头自检 DDL 用；与「开始下载」按钮 on_click 的状态置位一致）
+    func begin_download() {
+        if started { return }
+        started = true
+        finished = false
+        cancelling = false
+        paused = false
+        done = 0
+        fail = 0
+        setRunningUi(true)
+        stat.set_text("开始下载…")
+        wantStart = true
+        SDL3.markFrameRedraw()
+    }
+
     // 本轮状态复位 + 任务表行（build 与 reset_batch 共用同一套口径 ✓）
-    pri func reset_state_rows(): Array[Array[string]] {
+    pri func reset_state_rows(): Array[TaskRow] {
         started = false
         paused = false
         finished = false
@@ -218,7 +243,7 @@ export struct DlWindow {
         got = []
         exp = []
         paths = []
-        Array[Array[string]] rows = []
+        Array[TaskRow] rows = []
         for jobs to j {
             // ★ 2026-10-18：**没有大小就记 0（未知）**，别再塞 1 ✗
             //   原来塞 1 会让"大小未知"的行一下显示成 100%（got/1）—— 与"未知"语义完全相反 ✓
@@ -230,9 +255,17 @@ export struct DlWindow {
             status.add("等待中")
             paths.add("")        // 落盘路径：start 消息到了就填 ✓（失败/取消时也能记下"半截文件在哪"）
             // "只下歌词"模式：格式/大小那两列没有意义 ⇒ 显示 "-"（歌词约几十 KB，不值得标）
-            rows.add([lbl(j), if lyriconly then "-" else j.ext, if lyriconly then "-" else j.sizetext, "0", "等待中"])
+            rows.add(new TaskRow(name = lbl(j), ext = if lyriconly then "-" else j.ext,
+                size = if lyriconly then "-" else j.sizetext, progress = "0", status = "等待中"))
         }
         return rows
+    }
+
+    // 把任务显示行填进表格（SDL 边界展开字符串单元格）
+    pri func apply_task_rows(Array[TaskRow] rows) {
+        table.set_struct_keys(["name", "ext", "size", "progress", "status"])
+        table.clear()
+        for rows to r { table.add_struct(r) }
     }
 
     // 说明行口径（build 与 reset_batch 共用）
@@ -253,7 +286,7 @@ export struct DlWindow {
             te = te + e
         }
         s = s + "，点「开始下载」开始（合计约 " + strings.fmt_size(te) + "）"
-        if hasflag(flags, "lyric") { s = s + "，并顺带下载歌词" }
+        if util.hasflag(flags, "lyric") { s = s + "，并顺带下载歌词" }
         return s
     }
 
@@ -264,7 +297,7 @@ export struct DlWindow {
         outdir = od
         maxw = mw
         closing = false
-        table.set_rows(reset_state_rows())
+        apply_task_rows(reset_state_rows())
         bar.set_value(0.0)
         setRunningUi(false)
         info.set_text(info_line())
@@ -291,7 +324,10 @@ export struct DlWindow {
         //   ⇒ 下面自己补一个 `raise()`，否则新窗口可能开在主窗口**后面**（观感像"没反应" ✗）
         dlg = SDL3.createModelessDialog({title: title, w: dw, h: tbH + dh})
         dlg.raise()
-        TitleBar tb = SDL3.dialogTitleBar(dlg, title)
+        // ★ v25：标题栏配色按当前主题（并登记，换肤时重放）
+        TitleBar tb = SDL3.dialogTitleBarEx(dlg, title, {bg_color: ui.title_bg(), text_color: ui.title_text(), hover_color: ui.title_hover(),
+                                                      close_hover_color: ui.title_close(), icon_color: ui.title_icon(), sep_color: ui.title_sep()})
+        ui.title_dialog(tb)
         var droot = SDL3.createVBox({x: 0, y: 0, w: dw, h: dh, pad_x: 16, pad_y: 14, spacing: 8})
         dlg.setRootAt(droot, 0, tb.get_h())
         // ★ 2026-10-09：内容拆成**两个页签**（页 0 = 下载任务 / 页 1 = 下载历史 ✓）
@@ -300,12 +336,11 @@ export struct DlWindow {
         //   （做法照 leno_gui 数据看板 dashboard.leno 与主界面：`setPageLayout` ⇒ 页内也是布局驱动 ✓）
         //   padY 12：页签头与页内容之间留一口气（原先 0 ⇒ 按钮行紧贴「下载 / 历史」标签，挤 ✗）
         //   spacing 10：表 / 进度条 / 说明 / 按钮各行之间也松一点 ✓
-        var page0 = SDL3.createVBox({pad_x: 0, pad_y: 12, spacing: 10})
+        var page0 = SDL3.createVBox({pad_x: 0, pad_y: 8, spacing: 6})
 
         // 重置本轮状态 + 任务表行（★ 2026-12-02：抽成方法，窗口复用时同一套口径 ✓）
         closing = false
         orphan = []                  // 上一批"被清空"留下的线程（新窗口实例本来也是空的 ✓ 写在这里防漏 ✓）
-        Array[Array[string]] rows = reset_state_rows()
 
         table = SDL3.createTable({
             headers: ["歌曲", "格式", "大小", "进度", "状态"],
@@ -314,8 +349,10 @@ export struct DlWindow {
             col_widths: [360.0, 64.0, 96.0, 104.0, 200.0],
             aligns: [0, 1, 2, 1, 1],
             header_aligns: [0, 1, 2, 1, 1],
-            zebra: true, item_h: 26, header_h: 28, font_size: 13,
+            zebra: true, item_h: 22, header_h: 24, font_size: 12,
             sortable: false, col_reorder: false, resizable: false,
+            radius: 10,
+            // ★ v25：表格配色交给主题（深色墨蓝 / 浅色晨雾），不再写死颜色
             empty_text: "还没有任务 —— 勾选歌曲后点「下载勾选」",
             // ★ 进度列 = **真进度条**（2026-10-07）：原先这列只能把进度写成文字"37%" ✗
             //   观感与下面那条总进度条**同源**（都出 sdl_progress.drawBar ✓）⇒ 不会一大一小两种样式
@@ -325,7 +362,7 @@ export struct DlWindow {
             image_col: 0, image_size: 16, image_gap: 6,
             image_path: dirs.join(dirs.join(dirs.res_dir(), "images"), "music.png")
         })
-        table.set_rows(rows)
+        apply_task_rows(reset_state_rows())
         // ★ 任务表右键菜单（2026-10-08 ✓ 用户反馈"下载里面也没有菜单" ✓）：
         //   针对**某一行**的操作（重试这一首 / 复制文件名 / 打开目录 ✓）—— 原先只有底下那排
         //   全局按钮，"这一首失败了想再下一次"只能整批重来 ✗
@@ -335,7 +372,7 @@ export struct DlWindow {
         table.get_context_menu().set_icon_follow_text(false)   // ★ 2026-12-01：彩色图标按原色画（见 search_page 注释）
         page0.add(table, {grow: 1, shrink: 1, align: 3})
 
-        bar = SDL3.createProgressBar({h: 16, show_text: true, font_size: 12})
+        bar = SDL3.createProgressBar({h: 14, show_text: true, font_size: 12})
         bar.set_value(0.0)
         page0.add(bar, {grow: 0, shrink: 0, align: 3})
 
@@ -351,16 +388,22 @@ export struct DlWindow {
         stat = SDL3.dialogLabel(stattext, 12)
         page0.add(stat, {grow: 0, shrink: 0, align: 0})
 
-        startBtn = SDL3.createButton({w: 130, h: 32, text: (if lyriconly then "开始下载歌词" else "开始下载"), type: "primary", font_size: 13})
-        pauseBtn = SDL3.createButton({w: 90, h: 32, text: "暂停", type: "dark", font_size: 13})
-        cancelBtn = SDL3.createButton({w: 90, h: 32, text: "取消", type: "dark", font_size: 13})
+        startBtn = SDL3.createButton({w: 130, h: 28, text: (if lyriconly then "开始下载歌词" else "开始下载"), type: "primary", font_size: 12})
+        pauseBtn = SDL3.createButton({w: 90, h: 28, text: "暂停", type: "dark", font_size: 12})
+        cancelBtn = SDL3.createButton({w: 90, h: 28, text: "取消", type: "dark", font_size: 12})
         // ★ 「清空」按钮（2026-10-09，用户口径）：把**任务表整表**清掉 —— 已完成的、以及**正在下载的**
         //   都能删；有下载在跑时**先提示**（确认框里说清"会取消它们"⇒ 见 askClearTasks ✓）
         //   ⚠ 与「取消」不同：取消只停下载、行还留着（状态写"已取消"✓）；清空是把行也抹掉 ✓
-        clearBtn = SDL3.createButton({w: 96, h: 32, text: "清空", type: "dark", font_size: 13})
+        clearBtn = SDL3.createButton({w: 96, h: 28, text: "清空", type: "dark", font_size: 12})
         clearBtn.set_tip("清空任务列表（含正在下载的 —— 会先取消它们；**不动**已下载的文件）")
-        openBtn = SDL3.createButton({w: 110, h: 32, text: "打开目录", type: "dark", font_size: 13})
-        closeBtn = SDL3.createButton({w: 90, h: 32, text: "关闭", type: "dark", font_size: 13})
+        openBtn = SDL3.createButton({w: 110, h: 28, text: "打开目录", type: "dark", font_size: 12})
+        closeBtn = SDL3.createButton({w: 90, h: 28, text: "关闭", type: "dark", font_size: 12})
+        ui.btn_success(startBtn)
+        ui.btn_secondary(pauseBtn)
+        ui.btn_secondary(cancelBtn)
+        ui.btn_danger(clearBtn)
+        ui.btn_secondary(openBtn)
+        ui.btn_secondary(closeBtn)
         pauseBtn.set_enabled(false)
         cancelBtn.set_enabled(false)
         clearBtn.set_enabled(jobs.len() > 0)     // 空表没什么可清 ⇒ 灰着（点不动 ≠ 点了没反应 ✓）
@@ -372,7 +415,7 @@ export struct DlWindow {
 
         // ---- 页签：0 = 下载（上面那整套）/ 1 = 历史 / 2 = 已下载（★ 2026-12-02）----
         tabs = SDL3.createTabControl({x: 0, y: 0, w: dw - 32, h: dh - 30, tabs: ["下载", "历史", "已下载"], active: 0,
-                                      show_header: true, border: false, bg_color: #F5F6F8FF})
+                                      show_header: true, border: false})
         tabs.setPageLayout(0, page0)
         tabs.setPageLayout(1, buildHistoryPage())
         tabs.setPageLayout(2, buildFilesPage())
@@ -645,21 +688,24 @@ export struct DlWindow {
 
     func buildHistoryPage(): VBox {
         // 口径与下载页一致：padY 12（页签头与工具行拉开）/ spacing 10 ✓
-        var page = SDL3.createVBox({pad_x: 0, pad_y: 12, spacing: 10})
+        var page = SDL3.createVBox({pad_x: 0, pad_y: 8, spacing: 6})
 
         // 工具行：按钮**同高同距**（30/8 太挤 ⇒ 32/10），宽度按文字长短给（96 / 116 / 116 ✓）
-        var row = SDL3.createHBox({h: 32, pad_x: 0, pad_y: 0, spacing: 10})
-        Button refreshBtn = SDL3.createButton({w: 96, h: 32, text: "刷新", type: "dark", font_size: 13})
+        var row = SDL3.createHBox({h: 28, pad_x: 0, pad_y: 0, spacing: 8})
+        Button refreshBtn = SDL3.createButton({w: 96, h: 28, text: "刷新", type: "dark", font_size: 12})
+        ui.btn_secondary(refreshBtn)
         refreshBtn.set_tip("重新从磁盘读一遍历史（在别处改过文件时用）")
         refreshBtn.on_click(func() { reloadHistory(); SDL3.markFrameRedraw() })
         row.add(refreshBtn, {grow: 0, shrink: 0, basis: 96, align: 3})
 
-        Button clearBtn = SDL3.createButton({w: 116, h: 32, text: "清空历史", type: "dark", font_size: 13})
+        Button clearBtn = SDL3.createButton({w: 116, h: 28, text: "清空历史", type: "dark", font_size: 12})
+        ui.btn_danger(clearBtn)
         clearBtn.set_tip("删掉全部历史记录（**不动**已经下载好的文件）")
         clearBtn.on_click(func() { askClearHistory() })
         row.add(clearBtn, {grow: 0, shrink: 0, basis: 116, align: 3})
 
-        Button openDirBtn = SDL3.createButton({w: 116, h: 32, text: "打开目录", type: "dark", font_size: 13})
+        Button openDirBtn = SDL3.createButton({w: 116, h: 28, text: "打开目录", type: "dark", font_size: 12})
+        ui.btn_secondary(openDirBtn)
         openDirBtn.set_tip("打开下载目录（历史里的文件都在那儿）")
         openDirBtn.on_click(func() { if not openfolder(outdir) { stat.set_text("打开目录失败：" + outdir) } })
         row.add(openDirBtn, {grow: 0, shrink: 0, basis: 116, align: 3})
@@ -677,8 +723,10 @@ export struct DlWindow {
             col_widths: [380.0, 64.0, 96.0, 134.0, 150.0],
             aligns: [0, 1, 2, 1, 1],
             header_aligns: [0, 1, 2, 1, 1],
-            zebra: true, item_h: 26, header_h: 28, font_size: 13,
+            zebra: true, item_h: 22, header_h: 24, font_size: 12,
             sortable: false, col_reorder: false, resizable: false,
+            radius: 10,
+
             empty_text: "还没有下载记录 —— 下完一首就会自动记在这儿"
         })
         histTable.on_context_will_open(func(int r) { buildHistMenu(r) })
@@ -689,7 +737,8 @@ export struct DlWindow {
 
         //   ⚠ 不要再给 `truncate:1 + max_w`（2026-10-09 实测）：那组合让 Label 的盒子只剩几十像素宽
         //     ⇒ 页面底部会显示成"共 0 记…" ✗（这行文本长度本来就固定、约 400px）⇒ 自然展开最省事 ✓
-        histLbl = SDL3.createLabel({text: "正在读历史…", font_size: 12})
+        histLbl = SDL3.createLabel({text: "正在读历史…", font_size: 12, text_color: ui.tx_dim()})
+        ui.reg_label(histLbl, "dim")
         page.add(histLbl, {grow: 0, shrink: 0, align: 1})
 
         reloadHistory()          // 建页时先读一次（窗口每次打开都是最新的 ✓）
@@ -697,13 +746,14 @@ export struct DlWindow {
     }
 
     // 从磁盘重读 + 重刷表格
+    //   ★ 结构化记录 → SDL Table 单元格数组的唯一适配边界（Table API 只接受字符串二维数组）
     func reloadHistory() {
         histItems = hist.load()
-        Array[Array[string]] rows = []
+        histTable.clear()
         for histItems to r {
-            rows.add([hist.hlabel(r), hist.hext(r), hist.hsize(r), hist.hstatus(r), hist.htime_text(r)])
+            // 逐行在 SDL 边界展开为单元格字符串（不再先攒二维数组）
+            histTable.add_row([r.label, r.ext, r.size, r.status, hist.htime_text(r)], "")
         }
-        histTable.set_rows(rows)
         histLbl.set_text("共 " + _str(histItems.len()) + " 条记录（新的在前；右键某行可复制 / 定位 / 删这一条）")
     }
 
@@ -713,18 +763,21 @@ export struct DlWindow {
     //   ⚠ 不做"重命名"：单文件拆 " - " 不可靠（歌名里可能带 -）—— 批量改名走历史（见设置页 ✓）
 
     func buildFilesPage(): VBox {
-        var page = SDL3.createVBox({pad_x: 0, pad_y: 12, spacing: 10})
-        var row = SDL3.createHBox({h: 32, pad_x: 0, pad_y: 0, spacing: 10})
-        Button refreshBtn = SDL3.createButton({w: 96, h: 32, text: "刷新", type: "dark", font_size: 13})
+        var page = SDL3.createVBox({pad_x: 0, pad_y: 8, spacing: 6})
+        var row = SDL3.createHBox({h: 28, pad_x: 0, pad_y: 0, spacing: 8})
+        Button refreshBtn = SDL3.createButton({w: 96, h: 28, text: "刷新", type: "dark", font_size: 12})
+        ui.btn_secondary(refreshBtn)
         refreshBtn.set_tip("重新扫一遍下载目录（在别处增删过文件时用）")
         refreshBtn.on_click(func() { reloadFiles(); SDL3.markFrameRedraw() })
         row.add(refreshBtn, {grow: 0, shrink: 0, basis: 96, align: 3})
-        Button openDirBtn = SDL3.createButton({w: 116, h: 32, text: "打开目录", type: "dark", font_size: 13})
+        Button openDirBtn = SDL3.createButton({w: 116, h: 28, text: "打开目录", type: "dark", font_size: 12})
+        ui.btn_secondary(openDirBtn)
         openDirBtn.set_tip("打开下载目录")
         openDirBtn.on_click(func() { if not openfolder(outdir) { stat.set_text("打开目录失败：" + outdir) } })
         row.add(openDirBtn, {grow: 0, shrink: 0, basis: 116, align: 3})
         // ★ 2026-12-02：整理旧歌词（旧版本把 `<512,-512>` 逐字标签写进了 .lrc）
-        Button cleanBtn = SDL3.createButton({w: 116, h: 32, text: "整理歌词", type: "dark", font_size: 13})
+        Button cleanBtn = SDL3.createButton({w: 116, h: 28, text: "整理歌词", type: "dark", font_size: 12})
+        ui.btn_secondary(cleanBtn)
         cleanBtn.set_tip("把旧 .lrc 里的 <mm,dd> 逐字标签去掉；逐字数据另存 .lrcx，本应用照样跟唱")
         cleanBtn.on_click(func() {
             SDL3.msgBoxIn(dlg, "整理歌词", [
@@ -748,15 +801,18 @@ export struct DlWindow {
             col_widths: [520.0, 110.0, 190.0],
             aligns: [0, 2, 1],
             header_aligns: [0, 2, 1],
-            zebra: true, item_h: 26, header_h: 28, font_size: 13,
+            zebra: true, item_h: 22, header_h: 24, font_size: 12,
             sortable: false, col_reorder: false, resizable: false,
+            radius: 10,
+
             empty_text: "下载目录里还没有音频文件"
         })
         filesTable.on_context_will_open(func(int r) { buildFilesMenu(r) })
         filesTable.on_context_select(func(int r, string id) { onFilesMenu(r, id) })
         page.add(filesTable, {grow: 1, shrink: 1, align: 3})
 
-        filesLbl = SDL3.createLabel({text: "正在扫描下载目录…", font_size: 12})
+        filesLbl = SDL3.createLabel({text: "正在扫描下载目录…", font_size: 12, text_color: ui.tx_dim()})
+        ui.reg_label(filesLbl, "dim")
         page.add(filesLbl, {grow: 0, shrink: 0, align: 1})
         reloadFiles()
         return page
@@ -799,9 +855,11 @@ export struct DlWindow {
             string t = ""
             if mt > 0 { t = times.format(mt, "%Y-%m-%d %H:%M") }
             filePaths.add(p)
-            fileRows.add([n, strings.fmt_size(sz), t])
+            fileRows.add(new FileRow(name = n, size = strings.fmt_size(sz), mtime = t))
         }
-        filesTable.set_rows(fileRows)
+        filesTable.set_struct_keys(["name", "size", "mtime"])
+        filesTable.clear()
+        for fileRows to fr { filesTable.add_struct(fr) }
         filesLbl.set_text("共 " + _str(fileRows.len()) + " 个音频（右键可复制文件名 / 定位 / 删除）")
     }
 
@@ -876,7 +934,7 @@ export struct DlWindow {
         }
         string size = "-"
         if nbytes > 0 { size = strings.fmt_size(nbytes) }
-        Array[Array[string]] one = [hist.mkrow(label, ext, size, statusText, path, times.now())]
+        Array[hist.HistoryItem] one = [hist.mkrow(label, ext, size, statusText, path, times.now())]
         hist.append(one)
         reloadHistory()
         // ★ 2026-12-02：新文件落盘了 ⇒「已下载」页也刷一下（用户停在该页时不用手点刷新 ✓）
@@ -917,7 +975,7 @@ export struct DlWindow {
 
     func onHistMenu(int r, string id) {
         if r < 0 or r >= histItems.len() { return }
-        Array[string] rec = histItems[r]
+        hist.HistoryItem rec = histItems[r]
         if id == "hcopy" {
             string nm = hist.hlabel(rec)
             string e = hist.hext(rec)
@@ -1178,7 +1236,7 @@ export func open_download(Array[srow.SongRow] jobs, Array[string] flags, string 
     w.outdir = outdir
     w.hostLbl = hostLbl
     w.maxw = maxworkers
-    w.lyriconly = hasflag(flags, "lyriconly")
+    w.lyriconly = util.hasflag(flags, "lyriconly")
     w.build()
     return w
 }

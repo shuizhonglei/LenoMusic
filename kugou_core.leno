@@ -6,7 +6,10 @@
 //     而且 hash **大小写敏感**：CDN 用它算 key，必须原样使用（别 to_lower ✗）
 //
 // 两个端点（都**不需要签名、不需要设备注册、不需要账号** ✓ 2026-10-08 实测）：
-//   搜索：GET https://mobilecdn.kugou.com/api/v3/search/song?format=json&keyword=..&page=1&pagesize=N&showtype=1
+//   搜索：GET https://mobiles.kugou.com/api/v3/search/song?format=json&keyword=..&page=1&pagesize=N&showtype=1
+//         ★ 2026-12-28：原 `mobilecdn.kugou.com` 证书 CN=*.cdn.myqcloud.com（主机名不匹配），
+//           默认开启 TLS 校验后报 SEC_E_WRONG_PRINCIPAL ⇒ 换 `mobiles.kugou.com`：
+//           同一接口、实测响应逐字段一致、证书正常（严格校验 200）✓
 //   取链：GET https://trackercdn.kugou.com/i/v2/?cdnBackup=1&behavior=download&pid=1&cmd=21&appid=1001
 //            &hash=<hash>&key=md5(<hash> + "kgcloudv2")
 //
@@ -45,7 +48,7 @@ use net.(HttpClient)
 use net.(Response)
 
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
-const SEARCH_API = "https://mobilecdn.kugou.com/api/v3/search/song?"
+const SEARCH_API = "https://mobiles.kugou.com/api/v3/search/song?"   // ★ 2026-12-28：原 mobilecdn 证书主机名不匹配，换同接口的 mobiles
 const CDN_API = "https://trackercdn.kugou.com/i/v2/"
 // ★ Web 搜索接口（移动端那条**没有 Res 母带档** ⇒ 第 ⑥ 条就是为它加的）：
 //   GET songsearch.kugou.com/song_search_v2?format=json&keyword=..&platform=WebFilter&page=1&pagesize=N
@@ -101,8 +104,8 @@ func tierok(Dict[string, any] s, string hashkey, string sizekey, string paykey, 
 
 // ==================== ① 搜索 ====================
 
-export func searchrows(HttpClient client, string keyword, int limit): Array[Array[string]] {
-    Array[Array[string]] rows = []
+export func searchrows(HttpClient client, string keyword, int limit): Array[srow.SongRow] {
+    Array[srow.SongRow] rows = []
     string q = net.buildQuery({"format": "json", "keyword": keyword, "page": "1", "pagesize": _str(limit), "showtype": "1"})
     Response resp = client.get(SEARCH_API + q)
     if not resp.ok() { return rows }
@@ -141,108 +144,45 @@ export func searchrows(HttpClient client, string keyword, int limit): Array[Arra
             id = h128
         }
 
-        Array[string] row = []
-        row.add(id)
-        row.add(jsons.get_str(s, "songname", ""))
-        row.add(jsons.get_str(s, "singername", ""))
-        row.add(jsons.get_str(s, "album_name", ""))
-        row.add(_str(jsons.get_int(s, "duration", 0)))
-        row.add(ext)
-        row.add(fmtsize(sizeb))
-        row.add(_str(sizeb))
-        row.add("kugou")
-        row.add("")             // 直链（第 10 项）：搜索末尾由第三方补上 —— 见头部 ⑤ / dl_engine.F_URL
-        row.add("")             // 封面（第 11 项）：Web 搜索的 Image 字段（mergewebimages 回填）
-        rows.add(row)
+        // ext 为空 = 三档都不可下（付费曲）；url 由搜索末尾的第三方补上
+        rows.add(new srow.SongRow(
+            id = id,
+            name = jsons.get_str(s, "songname", ""),
+            artist = jsons.get_str(s, "singername", ""),
+            album = jsons.get_str(s, "album_name", ""),
+            duration = _str(jsons.get_int(s, "duration", 0)),
+            ext = ext,
+            sizetext = fmtsize(sizeb),
+            bytes = sizeb,
+            src = "kugou",
+            url = ""))
     }
 
     // ★ ⑥ Res 母带档：移动端接口没有它 ⇒ 再发一次 **Web 搜索**（同关键词、同条数），
     //   按 FileHash 对齐，把已判可下的行升到母带（详见头部 ⑥ ✓）
-    //   ★ 2026-12-25：同一次 Web 搜索响应里还带 `Image`（封面）⇒ 顺手回填封面列 ✓
-    //   ⚠ 失败一律只是"保持三档"（错误在 webbody 里消化掉 ✓）——Res/封面绝不该影响主结果 ✓
+    //   ⚠ 失败一律只是"保持三档"（错误在 webresmap 里消化掉 ✓）——Res 绝不该影响主结果 ✓
     if rows.len() > 0 {
-        string wbody = webbody(client, keyword, limit)
-        if wbody != "" {
-            mergeweb(rows, parsewebres(wbody))
-            mergewebimages(rows, parsewebimages(wbody))
-        }
+        mergeweb(rows, webresmap(client, keyword, limit))
     }
 
     return rows
 }
 
-// 发一次 Web 搜索拿响应原文；失败 / 接口抽风 ⇒ 空串（不抛 ✓）
+// 发一次 Web 搜索并把响应解析成 Res 映射；失败 / 接口抽风 ⇒ **空表**（不抛 ✓）
 //   ⚠ 为什么单独一个函数：调用方（searchrows）就不必自己包 try 了，而且这里能用
 //     "赋值型 catch"满足编译器的「空 catch 会静默吞异常」检查 ✓
-func webbody(HttpClient client, string keyword, int limit): string {
-    string body = ""
+export func webresmap(HttpClient client, string keyword, int limit): Dict[string, Array[string]] {
+    Dict[string, Array[string]] out = {}
     try {
         string wq = net.buildQuery({"format": "json", "keyword": keyword, "platform": "WebFilter",
                                     "page": "1", "pagesize": _str(limit)})
         Response wresp = client.get(WEB_SEARCH_API + wq)
-        if wresp.ok() { body = wresp.body }
+        if not wresp.ok() { return out }
+        out = parsewebres(wresp.body)
     } catch e {
-        body = ""     // 有意忽略：Res/封面只是锦上添花，网络抽风不该把三档结果也带走 ✓
-    }
-    return body
-}
-
-// ★ 2026-12-25（封面下载）：Web 搜索响应里的封面映射 { hash(大写) : 480 档封面 URL }
-//   `Image` 形如 `http://imge.kugou.com/stdmusic/{size}/…jpg`（{size} 可换 240/480/1000，实测均有效）
-//   三档 + Res 共四个 hash **全建索引**（行里的 id 可能是 SQ/320/128/Res 任一档，同 parsewebres 的理由 ✓）
-//   **纯函数** ⇒ 离线回归直接压它（test/test_kugou_search.leno ✓）
-export func parsewebimages(string body): Dict[string, string] {
-    Dict[string, string] out = {}
-    var root = jsons.decode(body) as Dict[string, any]
-    if root == null { return out }
-    var data = root["data"] as Dict[string, any]
-    if data == null { return out }
-    var lists = data["lists"]
-    if not (lists is Array) { return out }
-    for lists to it {
-        var s = it as Dict[string, any]
-        if s == null { continue }
-        string img = jsons.get_str(s, "Image", "")
-        if img == "" { img = jsons.get_str(s, "AlbumImage", "") }
-        if img == "" { continue }
-        // 部分是**歌手头像**（singerimg…softhead）不是专辑封面 ⇒ 不收，留给下载时 album_img 兜底 ✓
-        if img.find("imge.kugou.com/stdmusic") < 0 { continue }
-        img = img.replace("{size}", "480")
-        Array[string] keys = []
-        keys.add(jsons.get_str(s, "FileHash", ""))
-        keys.add(jsons.get_str(s, "HQFileHash", ""))
-        keys.add(jsons.get_str(s, "SQFileHash", ""))
-        keys.add(jsons.get_str(s, "ResFileHash", ""))
-        for keys to k {
-            string kk = k.to_upper()
-            if kk != "" { out[kk] = img }
-        }
+        out = {}      // 有意忽略：Res 只是锦上添花，网络抽风不该把三档结果也带走 ✓
     }
     return out
-}
-
-// 把封面 URL 补进搜索行（原地改；按行 id 大写查，键与 parsewebimages 同口径 ✓）
-export func mergewebimages(Array[Array[string]] rows, Dict[string, string] imgmap) {
-    if imgmap.len() == 0 { return }
-    for rows to row {
-        string k = srow.rowid(row).to_upper()
-        if not imgmap.has(k) { continue }
-        string u = _str(imgmap[k])
-        if u != "" { srow.setcover(row, u) }
-    }
-}
-
-// 下载时兜底取封面：按 hash 查歌曲信息的 `album_img`（Web 搜索没命中 / 没 Image 时用）
-//   （参考 Aria 的酷我封面兜底思路；实测 m.kugou.com getSongInfo 的 album_img 带 {size} 占位 ✓）
-export func coverurl(HttpClient client, string songid): string {
-    if songid == "" { return "" }
-    Response resp = client.get("http://m.kugou.com/app/i/getSongInfo.php?cmd=playInfo&hash=" + songid)
-    if not resp.ok() { return "" }
-    var d = jsons.decode(resp.body) as Dict[string, any]
-    if d == null { return "" }
-    string img = jsons.get_str(d, "album_img", "")
-    if img == "" or img.find("imge.kugou.com/stdmusic") < 0 { return "" }
-    return img.replace("{size}", "480")
 }
 
 // ==================== ⑥ Res 母带档（2026-10-09）====================
@@ -292,41 +232,39 @@ export func parsewebres(string body): Dict[string, Array[string]] {
 //     （口径与头部 ⑥ 一致：母带的权限跟 SQ 档走 ✓）
 //   · **只在母带更大时**替换（母带一般更大；顺带过滤掉档位倒挂的脏数据 ✓）
 //   · 换档后把第 10 项直链清空（原来那条是 SQ 的链，已经不对了 ⇒ 让下载时现取 ✓）
-export func mergeweb(Array[Array[string]] rows, Dict[string, Array[string]] webmap) {
+export func mergeweb(Array[srow.SongRow] rows, Dict[string, Array[string]] webmap) {
     if webmap.len() == 0 { return }
     for rows to row {
-        if srow.rowext(row) == "" { continue }
-        int cur = srow.rowbytes(row)
+        if row.ext == "" { continue }
+        int cur = row.bytes
         if cur <= 0 { continue }
-        var one = webmap[srow.rowid(row).to_upper()] as Array[string]
+        var one = webmap[row.id.to_upper()] as Array[string]
         if one == null or one.len() < 2 { continue }
         int rs = _int_or(one[1], 0)
         if rs <= cur { continue }
-        // ★ 2026-11-10：写入改用具名 setter（原来 `row[srow.F_XXX] = …` 按位置写，
-        //   字段顺序一调就静默串列；setter 里自带"越界先补空串"）
-        srow.setid(row, one[0])        // ResFileHash（**大写**，大小写敏感 ⇒ 原样存 ✓）
-        srow.setext(row, "flac")
-        srow.setsizetext(row, fmtsize(rs))
-        srow.setbytes(row, rs)
-        srow.seturl(row, "")           // 直链要重取（旧的是 SQ 的链 ✗）
+        row.id = one[0]        // ResFileHash（**大写**，大小写敏感 ⇒ 原样存 ✓）
+        row.ext = "flac"
+        row.sizetext = fmtsize(rs)
+        row.bytes = rs
+        row.url = ""           // 直链要重取（旧的是 SQ 的链 ✗）
     }
 }
 
 // 对**一行**补第三方聚合直链（原地改 ext / 体积 / 直链）；拿不到就保持原样 ✓
-//   为什么从 searchrows 里拧出来：付费曲每条要串 1~2 次请求 ⇒ 交给 dl_engine.probe_rows 并行 ✓
+//   为什么从 searchrows 里拧出来：付费曲每条要串 1~2 次请求 ⇒ 交给 dl_engine.probe_rows_budget 并行 ✓
 //   免费曲**不动**：官方 CDN 已经给 flac，不必再发一次请求（省时且不改变既有行为 ✓）
 //   拿不到就保持原样（列表留空 = 下不了 ✓）
-export func proberow(HttpClient client, Array[string] row) {
-    if srow.rowext(row) != "" { return }                // 已有格式 ⇒ 官方已给直链，不动✓
-    Array[string] tp = thirdparty.resolve(client, "kugou", srow.rowid(row))
+export func proberow(HttpClient client, srow.SongRow row) {
+    if row.ext != "" { return }                // 已有格式 ⇒ 官方已给直链，不动✓
+    Array[string] tp = thirdparty.resolve(client, "kugou", row.id)
     if tp.len() < 3 { return }
-    srow.setext(row, tp[1])
+    row.ext = tp[1]
     int tb = _int_or(tp[2], 0)
     if tb > 0 {
-        srow.setsizetext(row, fmtsize(tb))
-        srow.setbytes(row, tb)
+        row.sizetext = fmtsize(tb)
+        row.bytes = tb
     }
-    srow.seturl(row, tp[0])
+    row.url = tp[0]
 }
 
 // ==================== ② 取直链 ====================

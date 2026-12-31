@@ -20,8 +20,7 @@
 //             ⇒ 页与宿主的控件是**交叉**的，硬切会把布局顺序弄乱 ✗）
 //             以及 `tick()`、`status_label()`、`rows() / row(i) / row_count() / table_ref()`、
 //             `picked() / picked_sources() / keyword() / limit() / fmt_want() / fmt_ok(row)`、
-//             `searching() / start_search(kw) / keyword_into(kw) / check_all() / check_none()`、
-//             `refresh_count() / set_fmt_pref(v)`
+//             `searching() / start_search(kw) / check_all()`、`refresh_count() / set_fmt_pref(v)`
 //   · 要宿主出手的七件事走**回调**（与 player_bar 的 `stateChanged` 同款：set_on_xxx 装、用前判 null）：
 //       `set_on_dirty`         —— 有"要记住"的项变了（条数 / 音源勾选 / 歌词开关 / 格式偏好）⇒ 宿主攒批落盘 ✓
 //       `set_on_dl_checked`    —— 点「下载勾选」⇒ 宿主 `onDownloadChecked()` ✓
@@ -43,6 +42,8 @@ import SDL3
 import "./dl_engine.leno" as eng
 import "./songrow.leno" as srow           // ★ 2026-11-10：行 → SongRow（本页不再直接读 F_*，见 to_row）
 import "./dl_settings.leno" as dlset   // ⚠ 只借它的**常量与钳位口径**（LIMIT_MIN/MAX ✓）—— 本页不读盘 ✗
+import "./ui_theme.leno" as ui         // ★ v25：主题配色 / 换肤登记
+import "./thirdparty.leno" as tp     // ★ 2026-12-28：第三方接口失败分类提示
 use SDL3.(Table, Button, CheckBox, ComboBox, Edit, Label, HBox, VBox, ProgressBar, SpinBox)
 
 // ==================== 表格行：按**字段名**绑列（2026-11-10，P1）====================
@@ -70,6 +71,19 @@ export func search_keys(): Array[string] {
 
 export func search_headers(): Array[string] {
     return ["", "歌名", "歌手", "专辑", "时长", "格式", "大小", "来源"]
+}
+
+// 线程 join 包一层 try：worker 以 error 结束时 join 会抛（同 dl_window.tick 的兜底）；
+//   搜索页旧逻辑没兜住 ⇒ 每拍重复抛，整轮搜索卡在半途。失败返回空数组，由调用方决定回退。
+func join_rows_safe(Thread t): Array[srow.SongRow] {
+    Array[srow.SongRow] out = []
+    try {
+        var got = t.join() as Array[srow.SongRow]
+        if got != null { out = got }
+    } catch e {
+        out = []
+    }
+    return out
 }
 
 // ★ 线程入口（2026-10-12 TH2 起）：模块函数、闭包都能直接作 `threads.start` 入口 ✓
@@ -108,10 +122,10 @@ export struct SearchPage {
     Array[bool] srcAvail
 
     // ===== 数据 =====
-    Array[Array[string]] songs        // 当前**展示**的行（= allRows 或 keptRows，见 showHidden ✓）
+    Array[srow.SongRow] songs        // 当前**展示**的行（= allRows 或 keptRows，见 showHidden ✓）
     // ★ 2026-10-20：保留两份 —— 默认只显示“可下载”的；勾「显示未找到直链」时看全部 ✓
-    Array[Array[string]] allRows = []     // 本轮全部（含无直链 / 试听片段）
-    Array[Array[string]] keptRows = []    // 过滤后（能下的）
+    Array[srow.SongRow] allRows = []     // 本轮全部（含无直链 / 试听片段）
+    Array[srow.SongRow] keptRows = []    // 过滤后（能下的）
     bool showHidden = false               // 用户是否勾了“显示未找到直链”
     CheckBox showHiddenBox                // 上面那个勾选框（make_search_row 里建 ✓）
     Button retryHiddenBtn                 // 「重试隐藏」按钮（re-probe 被过滤掉的那些 ✓）
@@ -120,7 +134,7 @@ export struct SearchPage {
     int hiddenTrial = 0                   // 只有试听片段
     // 重试隐藏项的后台线程（与搜索的两阶段线程分开，互不干扰 ✓）
     Array[Thread] retryThreads = []
-    Array[Array[Array[string]]] retryParts = []
+    Array[Array[srow.SongRow]] retryParts = []
     bool retrying = false
     // ★ 格式过滤的**用户选择**（"" = 全部格式）—— ⚠ 与 `fmtBox` 的当前值**不是一回事** ✗：
     //   每次搜索都会**程序化**重填下拉（`refresh_fmt_items`：选项 = 搜到的那些格式）⇒ 用户上次选的
@@ -140,8 +154,8 @@ export struct SearchPage {
     Array[Thread] searchThreads = []
     int searchPhase = 0                       // 0 = 阶段 A；1 = 阶段 B
     int phaseBT0 = 0                          // 阶段 B 起始时刻（状态行报“已等 Ns”，用户知道没卡死 ✓）
-    Array[Array[string]] searchRowsA = []     // 阶段 A 收集到的行（阶段 B 的输入 ✓）
-    Array[Array[Array[string]]] searchParts = []  // 阶段 B 各线程的入参（join 失手时退回它 ⇒ 一首都不丢 ✓）
+    Array[srow.SongRow] searchRowsA = []     // 阶段 A 收集到的行（阶段 B 的输入 ✓）
+    Array[Array[srow.SongRow]] searchParts = []  // 阶段 B 各线程的入参（join 失手时退回它 ⇒ 一首都不丢 ✓）
     // ★ 2026-10-18：**边搜边显示** —— 阶段 A 的线程按音源起，谁先回就先 join 谁、先上屏 ✓
     //   为什么要有：原先要等**所有**音源 + 逐首补直链全跑完才 `fill_table` ⇒ 界面上一直空着 ✗
     //   （用户实测截图：状态栏已经"已搜到 100 首，正在逐首取无损直链"，表里却一个字都没有 ✓）
@@ -152,16 +166,11 @@ export struct SearchPage {
     string searchErr = ""             // 失败原因（worker 报错时记下，别让"没搜到结果"盖掉真因 ✓）
     int searchHidden = 0              // 本次被隐藏的条数（没大小 = 拿不到直链 ⇒ 不入表 ✓ 见 has_size）
     int busyPhase = 0                 // 进度条脉冲相位（"忙"指示）
-    // ★ 打字即搜（防抖）：输入变化先记下关键词与时刻，停手 600ms 后自动起搜；
-    //   搜索进行中改了词也不丢——等这轮结束，tick 里会接着搜新词。
-    string instantKw = ""             // 待自动搜索的关键词（"" = 无待搜）
-    int instantAt = 0                 // 最后一次输入变化的时刻 ms
-    string lastSearchedKw = ""        // 上一轮实际搜过的词（同词不重复搜）
     int searchT0 = 0                  // 发起时刻（给 DSEARCH 自检报耗时用 ✓）
 
     // ===== 线程入口（宿主给的**函数值** ✓ —— 本文件是模块，自己写的 worker 会被拦 ✗ 见文件头）=====
-    pri func(string, string, int, any):Array[Array[string]] searchWorker   // 阶段 A：一个音源一条
-    pri func(Array[Array[string]]):Array[Array[string]] probeWorker        // 阶段 B：一片行一条
+    pri func(string, string, int, any):Array[srow.SongRow] searchWorker   // 阶段 A：一个音源一条
+    pri func(Array[srow.SongRow]):Array[srow.SongRow] probeWorker        // 阶段 B：一片行一条
 
     // ===== 宿主回调（用前判 null ✓ 见文件头）=====
     pri func():void dirty
@@ -171,6 +180,7 @@ export struct SearchPage {
     pri func(int):void ctxMenu
     pri func(int, string):void ctxSelect
     pri func(int, int, int):void searchDone    // (命中, 隐藏, 耗时 ms)
+    pri func(string):bool linkOpen             // ★ v21：搜索框粘贴抖音分享链接 ⇒ 宿主直接解析并播 MV
 
     // ==================== 宿主接口 ====================
     func set_on_dirty(func():void cb) { dirty = cb }
@@ -180,8 +190,9 @@ export struct SearchPage {
     func set_on_ctx_menu(func(int):void cb) { ctxMenu = cb }
     func set_on_ctx_select(func(int, string):void cb) { ctxSelect = cb }
     func set_on_search_done(func(int, int, int):void cb) { searchDone = cb }
-    func set_workers(func(string, string, int, any):Array[Array[string]] search,
-                     func(Array[Array[string]]):Array[Array[string]] probe) {
+    func set_on_link(func(string):bool cb) { linkOpen = cb }
+    func set_workers(func(string, string, int, any):Array[srow.SongRow] search,
+                     func(Array[srow.SongRow]):Array[srow.SongRow] probe) {
         searchWorker = search
         probeWorker = probe
     }
@@ -192,11 +203,11 @@ export struct SearchPage {
     pri func notify_dirty() { if dirty != null { dirty() } }
 
     // ---- 给宿主的只读口（ctx_* / 下载判定 / 自检都从这儿取 ✓ 别让宿主直摸字段 ✗）----
-    func rows(): Array[Array[string]] { return songs }
+    func rows(): Array[srow.SongRow] { return songs }
     // ★ 2026-10-20：`i` 是**表格显示行**（可能已排序）⇒ 换成数据下标再取 ✓
-    func row(int i): Array[string] {
+    func row(int i): srow.SongRow {
         int r = song_at(i)
-        if r < 0 or r >= songs.len() { return [] }
+        if r < 0 or r >= songs.len() { return srow.empty_song() }
         return songs[r]
     }
     // 给宿主用：显示行 → 数据行（起播整表时要把起始行换回数据下标 ✓）
@@ -205,19 +216,23 @@ export struct SearchPage {
     func table_ref(): Table { return table }
     func status_label(): Label { return stateLbl }
     func keyword(): string { return keywordEdit.get_text() }
+
+    // ★ 2026-12-26：搜索/筛选输入框是否正在输入（空格键播放暂停别抢走空格字符 ✓）
+    func input_focused(): bool {
+        bool a = keywordEdit.is_focused()
+        bool b = false
+        if filterReady { b = filterEdit.is_focused() }
+        return a or b
+    }
     func limit(): int { return _int(limitSpin.get_value()) }
     func fmt_pref(): string { return fmtPref }
-    func search_err(): string { return searchErr }
     func searching_now(): bool { return searching }
-    func hidden_count(): int { return searchHidden }
-    func elapsed_ms(): int { return _int(times.ms()) - searchT0 }
     func check_all() { table.check_all(); update_count(); SDL3.markFrameRedraw() }
-    func check_none() { table.uncheck_all(); update_count(); SDL3.markFrameRedraw() }
     func refresh_count() { update_count() }
 
     // 勾选行 → 歌曲行（**按当前格式过滤** ✓ 见下面格式过滤那一段）
-    func picked(): Array[Array[string]] {
-        Array[Array[string]] out = []
+    func picked(): Array[srow.SongRow] {
+        Array[srow.SongRow] out = []
         Array[int] checked = table.get_checked_rows()
         for checked to i {
             int r = song_at(i)
@@ -229,25 +244,27 @@ export struct SearchPage {
     }
 
     func checked_count(): int { return table.get_checked_rows().len() }
+
+    // 勾选行 → 歌曲行，**不过滤格式**（「收藏」用：收藏不该因为格式筛选丢歌 ✓）
+    func checked_all(): Array[srow.SongRow] {
+        Array[srow.SongRow] out = []
+        Array[int] checked = table.get_checked_rows()
+        for checked to i {
+            int r = song_at(i)
+            if r >= 0 and r < songs.len() { out.add(songs[r]) }
+        }
+        return out
+    }
+
     // 选中的行（Ctrl/Shift 多选）→ 歌曲行：吃格式过滤的那份（「下载选中行」用 ✓）
-    func selected_picked(): Array[Array[string]] {
-        Array[Array[string]] out = []
+    func selected_picked(): Array[srow.SongRow] {
+        Array[srow.SongRow] out = []
         Array[int] sel = table.get_selected_rows()
         for sel to i {
             int r = song_at(i)
             if r >= 0 and r < songs.len() {
                 if fmt_ok(songs[r]) { out.add(songs[r]) }
             }
-        }
-        return out
-    }
-    // 同样选中的行，但**不过滤**（「只下歌词」用 —— 它不管格式 ✓ 见宿主 onLyricSelected ✓）
-    func selected_all(): Array[Array[string]] {
-        Array[Array[string]] out = []
-        Array[int] sel = table.get_selected_rows()
-        for sel to i {
-            int r = song_at(i)
-            if r >= 0 and r < songs.len() { out.add(songs[r]) }
         }
         return out
     }
@@ -264,8 +281,6 @@ export struct SearchPage {
         return out
     }
 
-    // 宿主（右键菜单"搜索这首歌"）用：把关键词填进搜索框，**不起搜**（是否起搜由宿主决定 ✓）
-    func keyword_into(string kw) { keywordEdit.set_text(kw) }
     // 宿主（自检 / 菜单）用：填词 + 起搜（= 用户按回车那条路 ✓）
     func start_search(string kw) {
         keywordEdit.set_text(kw)
@@ -295,25 +310,21 @@ export struct SearchPage {
         r.duration = eng.fmtduration(_int(s.duration))
         r.ext = s.ext
         r.size = s.sizetext
-        // ★ 2026-12-25：老行/酷我行 src 可能为空（缺第 8 段）⇒ 显示名按 kuwo 回落，
-        //   否则「来源」列对酷我结果显示空白（issue #10/#17 用户反馈“来源那列是空的”）
-        string sid = if s.src == "" then "kuwo" else s.src
-        r.src = src_name(sid)
+        r.src = src_name(s.src)          // 行的来源标记本来就是音源 id（见 SongRow.src）
         return r
     }
 
     func fill_table() {
-        // ★ 列顺序只在 `search_keys()` 里（与 `search_headers()` 同序 ✓）
+        // ★ v30：结构化显示行直接喂给 Table（add_struct 在 SDL 边界展开为字符串单元格）
         table.set_struct_keys(search_keys())
-        Array[Array[string]] rows = []
+        table.clear()
         viewIdx = []
         string q = filter_want()
         for songs.len() to k {
             if not srow.match_filter(songs[k], q) { continue }
             viewIdx.add(k)
-            rows.add(table.struct_row(to_row(srow.from_row(songs[k]))))
+            table.add_struct(to_row(songs[k]))
         }
-        table.set_rows(rows)
         // ★ 2026-10-22（群友建议）：**默认不勾选** —— 多数人只挑两三首下，
         //   默认全勾容易误下整张表；要全下点「全选」即可 ✓
         table.uncheck_all()
@@ -353,12 +364,11 @@ export struct SearchPage {
     }
 
     // 这一行符合当前过滤吗 ✓（没给扩展名的行算"未知" ⇒ 只有"全部"才放行 ✓）
-    func fmt_ok(Array[string] row): bool {
+    func fmt_ok(srow.SongRow row): bool {
         string want = fmt_want()
         if want == "" { return true }
         string e = "未知"
-        // ★ 2026-11-10：走只读存取函数（越界给 ""，自带长度防御 ⇒ 不用再写 `len() > F_EXT`）
-        string ex = srow.rowext(row)
+        string ex = row.ext
         if ex != "" { e = strings.to_lower(ex) }
         return e == want
     }
@@ -369,10 +379,10 @@ export struct SearchPage {
         Array[string] exts = []
         // ★ 选项要来自**全部候选**（base_rows），不是当前已过滤的 songs ——
         //   否则选了 mp3 之后下拉里就只剩 mp3，想换 flac 都换不回去 ✗
-        Array[Array[string]] cand = base_rows()
+        Array[srow.SongRow] cand = base_rows()
         for cand to s {
             string e = "未知"
-            string ex = srow.rowext(s)              // ★ 2026-11-10：同上，走存取函数
+            string ex = s.ext
             if ex != "" { e = strings.to_lower(ex) }
             bool has = false
             for exts to x { if x == e { has = true } }
@@ -430,7 +440,7 @@ export struct SearchPage {
             stateLbl.set_text("格式：全部 —— 勾选的都会下")
         } else {
             int n = 0
-            Array[Array[string]] all0 = base_rows()
+            Array[srow.SongRow] all0 = base_rows()
             for all0 to s { if fmt_ok(s) { n = n + 1 } }
             stateLbl.set_text("格式：只要 " + want + " —— 搜到的 " + _str(all0.len()) + " 首里有 " + _str(n) + " 首")
         }
@@ -450,6 +460,14 @@ export struct SearchPage {
             SDL3.markFrameRedraw()
             return
         }
+        // ★ v21：粘贴抖音分享链接 / 视频 ID ⇒ 交给宿主解析公开分享页并播 MV，不当作歌曲关键词去搜
+        if linkOpen != null {
+            if linkOpen(keyword) {
+                stateLbl.set_text("检测到抖音分享链接：正在后台解析 MV，稍后自动播放…")
+                SDL3.markFrameRedraw()
+                return
+            }
+        }
         Array[string] srcs = picked_sources()
         if srcs.len() == 0 {
             stateLbl.set_text("至少勾选一个音源")
@@ -460,8 +478,7 @@ export struct SearchPage {
         if limit < 1 { limit = 20 }
 
         searching = true
-        lastSearchedKw = keyword
-        if instantKw == keyword { instantKw = "" }
+        tp.reset_fail()                 // ★ 2026-12-28：新一轮搜索清空上一轮失败分类
         searchErr = ""
         searchHidden = 0
         hiddenNoLink = 0
@@ -553,11 +570,10 @@ export struct SearchPage {
                 i = i + 1
                 continue
             }
-            var got = t.join() as Array[Array[string]]
+            var got = join_rows_safe(t)
             if i < searchJoined.len() { searchJoined[i] = true }
-            if got != null {
-                Array[Array[string]] one = got
-                for one to r { searchRowsA.add(r) }
+            if got.len() > 0 {
+                for got to r { searchRowsA.add(r) }
                 changed = true
             }
             i = i + 1
@@ -579,22 +595,26 @@ export struct SearchPage {
             start_phase_b()                  // 0 行时它自己会 finish_search([]) ✓
             return
         }
-        Array[Array[string]] rows = []
+        Array[srow.SongRow] rows = []
         int idx = 0
         for searchThreads to t {
-            var got = t.join() as Array[Array[string]]
-            if got == null and idx < searchParts.len() {
-                // ★ 线程失手（极罕见）⇒ 退回**它那份入参**（未补直链、但仍是官方结果 ✓ 一首都不丢）
+            Array[srow.SongRow] got = []
+            bool joined = true
+            try {
+                var jv = t.join() as Array[srow.SongRow]
+                if jv != null { got = jv }
+            } catch e {
+                joined = false          // ★ 2026-12-28：线程以 error 结束 ⇒ join 抛；旧逻辑没兜，搜索卡死
+            }
+            if (not joined or got.len() == 0) and idx < searchParts.len() {
+                // ★ 线程失手 ⇒ 退回**它那份入参**（未补直链、但仍是官方结果 ✓ 一首都不丢）
                 got = searchParts[idx]
             }
-            if got != null {
-                Array[Array[string]] one = got
-                for one to r { rows.add(r) }
-            }
+            for got to r { rows.add(r) }
             idx = idx + 1
         }
         searchThreads = []
-        Array[Array[string]] kept = eng.keep_downloadable(rows)
+        Array[srow.SongRow] kept = eng.keep_downloadable(rows)
         allRows = rows                  // 全部留着：勾「显示未找到直链」/「重试隐藏」时要用 ✓
         keptRows = kept
         recount_hidden()                // 隐藏数 + 原因（无直链 / 试听片段 ✓）
@@ -602,7 +622,7 @@ export struct SearchPage {
     }
 
     // 当前可见的“全部候选”（勾了显示隐藏 ⇒ allRows，否则只留能下的 ✓）
-    func base_rows(): Array[Array[string]] {
+    func base_rows(): Array[srow.SongRow] {
         if showHidden and allRows.len() > 0 { return allRows }
         return keptRows
     }
@@ -612,12 +632,12 @@ export struct SearchPage {
     //     原来格式只过滤**批量下载**，表格/播放队列仍是全部格式 ⇒ 两边看起来对不上 ✗
     //     ⇒ 现在格式选择**同时过滤表格与播放**：看到的就是会播的，顺序自然一致 ✓
     func apply_visibility() {
-        Array[Array[string]] base = base_rows()
+        Array[srow.SongRow] base = base_rows()
         string want = fmt_want()
         if want == "" {
             songs = base
         } else {
-            Array[Array[string]] keep = []
+            Array[srow.SongRow] keep = []
             for base to r {
                 if fmt_ok(r) { keep.add(r) }
             }
@@ -627,12 +647,6 @@ export struct SearchPage {
         update_count()
         refresh_retry_btn()
         SDL3.markFrameRedraw()
-    }
-
-    // 宿主 / 自检用：程序化勾选「显示未找到直链」✓
-    func set_show_hidden(bool v) {
-        showHiddenBox.set_checked(v)
-        on_show_hidden(v)
     }
 
     // 勾选框：「显示未找到直链」—— 勾上后把没直链 / 只有试听片段的也列出来（下载多半失败 ✓）
@@ -652,13 +666,13 @@ export struct SearchPage {
     }
 
     // 这一行现在能下吗（有格式+体积，且不是试听片段 ✓）
-    pri func row_playable(Array[string] row): bool {
+    pri func row_playable(srow.SongRow row): bool {
         return eng.has_size(row) and not eng.trial_clip(row)
     }
 
     // 当前被隐藏的那些行（勾了“显示未找到直链”时也在里面 ✓）
-    func hidden_rows(): Array[Array[string]] {
-        Array[Array[string]] out = []
+    func hidden_rows(): Array[srow.SongRow] {
+        Array[srow.SongRow] out = []
         for allRows to r {
             if not row_playable(r) { out.add(r) }
         }
@@ -685,7 +699,7 @@ export struct SearchPage {
     // 「重试隐藏」：把没直链 / 试听片段的行再探测一遍（12 路并行，后台跑 ✓）
     func start_retry_hidden() {
         if searching or retrying { return }
-        Array[Array[string]] hid = hidden_rows()
+        Array[srow.SongRow] hid = hidden_rows()
         if hid.len() == 0 {
             stateLbl.set_text("没有被隐藏的歌，不用重试")
             SDL3.markFrameRedraw()
@@ -710,13 +724,10 @@ export struct SearchPage {
         for retryThreads to t {
             if t.state() == "running" { return }
         }
-        Array[Array[string]] gotAll = []
+        Array[srow.SongRow] gotAll = []
         for retryThreads to t {
-            var g = t.join() as Array[Array[string]]
-            if g != null {
-                Array[Array[string]] one = g
-                for one to r { gotAll.add(r) }
-            }
+            Array[srow.SongRow] one = join_rows_safe(t)
+            for one to r { gotAll.add(r) }
         }
         retryThreads = []
         retryParts = []
@@ -724,25 +735,18 @@ export struct SearchPage {
         int fixed = 0
         int i = 0
         while i < gotAll.len() {
-            Array[string] rr = gotAll[i]
+            srow.SongRow rr = gotAll[i]
             string key = eng.songlabel(rr) + "||" + eng.srcid(rr)
             int j = 0
             while j < allRows.len() {
                 if eng.songlabel(allRows[j]) + "||" + eng.srcid(allRows[j]) == key {
                     bool before = row_playable(allRows[j])
-                    // ★ 2026-11-10：合并走 SongRow 具名字段（原来按下标抄四个位置，
-                    //   行长度一变就串列；字段名写错编译期就能查出来）。
-                    //   ⚠ 门槛沿用原判据 `rr.len() > F_URL`（= `has_field(rr, F_URL)`），
-                    //     不改成"url 非空"——那会变成"空值不覆盖"，是另一套语义。
-                    if srow.has_field(rr, srow.F_URL) {
-                        srow.SongRow got = srow.from_row(rr)
-                        srow.SongRow dst = srow.from_row(allRows[j])
-                        dst.ext = got.ext
-                        dst.sizetext = got.sizetext
-                        dst.bytes = got.bytes
-                        dst.url = got.url
-                        allRows[j] = srow.to_row(dst)
-                    }
+                    // ★ v29：SongRow 字段齐全 ⇒ 直接拷贝探到的直链/格式/体积（结构体引用语义，原地生效）
+                    srow.SongRow dst = allRows[j]
+                    dst.ext = rr.ext
+                    dst.sizetext = rr.sizetext
+                    dst.bytes = rr.bytes
+                    dst.url = rr.url
                     if not before and row_playable(allRows[j]) { fixed = fixed + 1 }
                     j = allRows.len()        // 命中即收手
                 }
@@ -764,7 +768,7 @@ export struct SearchPage {
     }
 
     // 搜索收尾：行已经拿齐（线程都 join 过了）
-    func finish_search(Array[Array[string]] rows) {
+    func finish_search(Array[srow.SongRow] rows) {
         searchThreads = []
         searchParts = []
         searchRowsA = []
@@ -778,17 +782,22 @@ export struct SearchPage {
         refresh_fmt_items()        // ★ 下拉框选项 = 搜到的那些格式（全部/flac/mp3/aac… ✓）
         btnSearch.set_enabled(true)
         busyBar.set_value(100.0)
+        // ★ 2026-12-28：第三方接口失败按「限流 / 无版权 / 网络」分类呈现，提示换源或稍后重试
+        string fhint = ""
+        if (rows.len() == 0 or searchHidden > 0) and tp.last_fail() != "" {
+            fhint = "；第三方接口最近失败：" + tp.last_fail() + "（可换源或稍后重试）"
+        }
         if rows.len() == 0 {
             // ★ 有错就报错：worker 抛异常时如果只说"没搜到结果"，用户根本无从下手
             //   （"青衣"那次就是这么被误判成"搜不到"的 ✓）
             if searchErr != "" {
-                stateLbl.set_text("搜索失败：" + searchErr)
+                stateLbl.set_text("搜索失败：" + searchErr + fhint)
             } else if searchHidden > 0 {
                 // ★ 搜到了、但全都没直链 / 只有试听片段 ⇒ 必须说清，否则和"搜不到"长得一模一样 ✗
                 stateLbl.set_text("搜到 " + _str(searchHidden) + " 首，但都没拿到完整直链（无直链 "
-                                  + _str(hiddenNoLink) + " / 试听片段 " + _str(hiddenTrial) + "）—— 已全部隐藏")
+                                  + _str(hiddenNoLink) + " / 试听片段 " + _str(hiddenTrial) + "）—— 已全部隐藏" + fhint)
             } else {
-                stateLbl.set_text("没搜到结果（接口可能被限流，或关键词无匹配）")
+                stateLbl.set_text("没搜到结果（接口可能被限流，或关键词无匹配）" + fhint)
             }
         } else {
             // ★ 隐藏数一并报出（否则用户会以为"搜索结果怎么少了" ✓）
@@ -797,7 +806,7 @@ export struct SearchPage {
                 hid = "；另 " + _str(searchHidden) + " 首已隐藏（无直链 " + _str(hiddenNoLink)
                       + " / 试听片段 " + _str(hiddenTrial) + "）"
             }
-            stateLbl.set_text("搜索完成：" + _str(rows.len()) + " 首（默认不勾选）" + hid)
+            stateLbl.set_text("搜索完成：" + _str(rows.len()) + " 首（默认不勾选）" + hid + fhint)
         }
         // ★ 搜索自检收尾（`DSEARCH` ✓）：打印与"要不要接着跑/退出"都归**宿主**（那些是它的全局量 ✓）
         if searchDone != null { searchDone(rows.len(), searchHidden, _int(times.ms()) - searchT0) }
@@ -809,17 +818,6 @@ export struct SearchPage {
         poll_search()
         pulse_busy()
         poll_retry()
-        poll_instant()
-    }
-
-    // 打字即搜的防抖判定（120ms 一拍）：停手满 600ms、词非空、与上轮不同、且不在搜索中才起搜
-    pri func poll_instant() {
-        if instantKw == "" or searching { return }
-        if _int(times.ms()) - instantAt < 600 { return }
-        string kw = instantKw
-        instantKw = ""
-        if kw == lastSearchedKw { return }
-        on_search()
     }
 
     func pulse_busy() {
@@ -856,7 +854,7 @@ export struct SearchPage {
         // 线程还活着 ⇒ 继续等（worker 结束 + 通道排空后再推进，避免丢最后几条消息）
         if search_running() {
             // ★ 2026-10-20：阶段 B 报"已等 Ns" —— 第三方接口慢时用户能看出**还在动**，
-            //   而不是"卡死了"（每片有预算：普通 15s / 含音乐库 60s，见 dl_engine.probe_rows_budget ✓）
+            //   而不是"卡死了"（每片另有 25s 预算，见 dl_engine.probe_rows_budget ✓）
             if searchPhase == 1 {
                 int el = (_int(times.ms()) - phaseBT0) / 1000
                 stateLbl.set_text("已搜到 " + _str(searchRowsA.len()) + " 首，正在逐首取无损直链（"
@@ -879,7 +877,7 @@ export struct SearchPage {
         for checked to i {
             int r = song_at(i)          // ★ 显示行 → 数据行（排序/筛选后也正确 ✓）
             if r >= 0 and r < songs.len() {
-                totalbytes = totalbytes + srow.rowbytes(songs[r])   // ★ 2026-11-10：走存取函数（自带越界防御）
+                totalbytes = totalbytes + songs[r].bytes
                 if fmt_ok(songs[r]) { match = match + 1 }
             }
         }
@@ -899,46 +897,44 @@ export struct SearchPage {
     // ==================== 页内四行一表（由宿主按原顺序摆进 page0 ✓）====================
     // ---- ① 搜索行：图标 + 关键词 + 搜索按钮 + 格式 + 每源条数 ----
     func make_search_row(): HBox {
-        var row1 = SDL3.createHBox({h: 34, pad_x: 0, pad_y: 0, spacing: 8})
+        var row1 = SDL3.createHBox({h: 30, pad_x: 0, pad_y: 0, spacing: 6})
         // ★ 搜索框左边的小音符（2026-10-08 ✓）：`images\music.png`
         //   它是**彩色**图（绿色音符 + 透明底 ✓）⇒ 不用 tint ✓；不给 `image_mode` ⇒ 走默认
         //   `MODE_ASPECT_FIT`（保持比例、完整显示 ✓）—— 给了 1（拉伸）就会被拉变形 ✗
-        var logo = SDL3.createImageView({w: 28, h: 28, image_path: rowIcon})
+        var logo = SDL3.createImageView({w: 22, h: 22, image_path: rowIcon})
         logo.set_tip("音乐下载器：搜歌 -> 勾选 -> 下载（下载目录可在下面改）")
-        row1.add(logo, {grow: 0, shrink: 0, basis: 28, align: 1})
+        row1.add(logo, {grow: 0, shrink: 0, basis: 22, align: 1})
         keywordEdit = SDL3.createEdit({
-            text: "", w: 380, h: 34, font_size: 15,
-            placeholder: "输入歌名 / 歌手，打字即搜（如：周杰伦 晴天）"
+            text: "", w: 380, h: 28, font_size: 13, radius: 8,
+            placeholder_color: #7E93B0FF,
+            placeholder: "输入歌名 / 歌手，回车或点「搜索」（如：周杰伦 晴天）"
         })
+        ui.style_edit(keywordEdit)        // ★ v25：边框/底色随主题（换肤后由 ui 重放）
         keywordEdit.on_enter(func() { on_search() })
-        // ★ 打字即搜：每次输入变化都刷新防抖计时（tick 里停手 600ms 后自动搜）；
-        //   删空只取消待搜、不清现有结果（方便改词重打）。set_text 不触发 on_change，
-        //   程序化填词（右键"搜索这首歌"/自检）不会误触发。
-        keywordEdit.on_change(func() {
-            string kw = keywordEdit.get_text().trim()
-            if kw == "" { instantKw = "" }
-            else { instantKw = kw; instantAt = _int(times.ms()) }
-        })
         row1.add(keywordEdit, {grow: 1, shrink: 1, align: 3})
-        btnSearch = SDL3.createButton({w: 90, h: 34, text: "搜索", type: "primary", font_size: 15})
-        btnSearch.set_tip("按勾选的音源搜索（当前只有酷我可用）")
+        btnSearch = SDL3.createButton({w: 80, h: 28, text: "搜索", type: "primary", font_size: 13})
+        ui.btn_primary(btnSearch)
+        btnSearch.set_tip("按勾选的音源搜索（在下方音源行勾选）")
         btnSearch.on_click(func() { on_search() })
-        row1.add(btnSearch, {grow: 0, shrink: 0, basis: 90, align: 3})
+        row1.add(btnSearch, {grow: 0, shrink: 0, basis: 80, align: 3})
         // ★ 格式下拉框（2026-10-08 ✓）——一次搜回来常混着 flac / mp3 / aac，只想下某种后缀时
         //   不用一行行取消勾选 ✓
         //   · 选项**按搜到的内容生成**（`refresh_fmt_items` ✓ 搜完才填 ✓）
         //   · 只作用于**批量下载**（「下载勾选」「下载选中行」✓）；右键「下载这一首」
         //     是**显式点名单曲** ⇒ 不拦 ✓（拦了就像"点了没反应" ✗）
         //   · 双击（= 播放 ✓）不碰下载 ⇒ 与这里无关 ✓
-        row1.add(SDL3.createLabel({text: "格式", font_size: 13}), {grow: 0, shrink: 0, align: 1})
+        Label fmtLbl = SDL3.createLabel({text: "格式", font_size: 12, text_color: ui.tx_sub()})
+        ui.reg_label(fmtLbl, "sub")
+        row1.add(fmtLbl, {grow: 0, shrink: 0, align: 1})
+        // ★ v25：下拉框不传显式色 ⇒ 跟随主题（深色墨蓝 / 浅色白底）
         fmtBox = SDL3.createComboBox({
-            w: 120, h: 32, font_size: 13, item_h: 26, selected: 0,
+            w: 104, h: 28, font_size: 12, item_h: 24, selected: 0, radius: 7,
             items: ["全部格式"],
             tip: "只下这种后缀的（搜索完成后按搜到的格式列出）"
         })
         fmtBox.on_change(func(int idx) { on_fmt_changed() })
         fmtBox.set_enabled(false)      // 还没搜 ⇒ 只有「全部格式」一项 ⇒ 先灰着（搜完由 refresh_fmt_items 打开 ✓）
-        row1.add(fmtBox, {grow: 0, shrink: 0, basis: 120, align: 3})
+        row1.add(fmtBox, {grow: 0, shrink: 0, basis: 104, align: 3})
         // ★ 2026-10-20（用户要求）：能查看“被隐藏的、没找到直链”的歌 ✓
         showHiddenBox = SDL3.createCheckBox({
             text: "显示未找到直链", checked: false, font_size: 12,
@@ -947,30 +943,34 @@ export struct SearchPage {
         showHiddenBox.on_change(func(bool v) { on_show_hidden(v) })
         row1.add(showHiddenBox, {grow: 0, shrink: 0, align: 1})
         // ★ 2026-10-22：被隐藏的歌再探一遍（第三方接口偶发失败时很有用 ✓）
-        retryHiddenBtn = SDL3.createButton({w: 84, h: 26, text: "重试隐藏", type: "dark", font_size: 12})
+        retryHiddenBtn = SDL3.createButton({w: 76, h: 24, text: "重试隐藏", type: "dark", font_size: 11})
+        ui.btn_secondary(retryHiddenBtn)
         retryHiddenBtn.set_tip("把没直链 / 只有试听片段的歌再取一次直链")
         retryHiddenBtn.on_click(func() { start_retry_hidden() })
         retryHiddenBtn.set_enabled(false)
-        row1.add(retryHiddenBtn, {grow: 0, shrink: 0, basis: 84, align: 3})
-        row1.add(SDL3.createLabel({text: "每源条数", font_size: 13}), {grow: 0, shrink: 0, align: 1})
+        row1.add(retryHiddenBtn, {grow: 0, shrink: 0, basis: 76, align: 3})
+        Label limLbl = SDL3.createLabel({text: "每源条数", font_size: 12, text_color: ui.tx_sub()})
+        ui.reg_label(limLbl, "sub")
+        row1.add(limLbl, {grow: 0, shrink: 0, align: 1})
         // ★ 条数记忆（2026-10-08 ✓）：初值取设置里的（读盘时已钳到 LIMIT_MIN..LIMIT_MAX ✓）；
         //   范围也直接引 dl_settings 的常量 ⇒ 控件与钳位**只有一处口径**（不会对不上 ✗）
-        limitSpin = SDL3.createSpinBox({w: 86, h: 32, min: dlset.LIMIT_MIN, max: dlset.LIMIT_MAX, step: 5, value: wantLimit, int_mode: true, font_size: 13})
+        // ★ v25：不传显式色 ⇒ SpinBox / 内部输入框都随主题
+        limitSpin = SDL3.createSpinBox({w: 78, h: 28, min: dlset.LIMIT_MIN, max: dlset.LIMIT_MAX, step: 5, value: wantLimit, int_mode: true, font_size: 12})
         limitSpin.set_tip("每个音源最多取多少条（酷我接口的 rn 参数；改了会记住）")
         limitSpin.on_change(func(float v) { notify_dirty() })     // ★ 改了记下来（攒批落盘 ✓）
-        row1.add(limitSpin, {grow: 0, shrink: 0, basis: 86, align: 3})
+        row1.add(limitSpin, {grow: 0, shrink: 0, basis: 78, align: 3})
         return row1
     }
 
     // ---- ② 音源勾选框：**追加到宿主给的那一行**里（那一行还装着宿主的"输出目录 + 选择目录" ✓
     //        ⇒ 顺序：音源复选框 -> 弹性空隙 -> 输出目录…… 与拆分前**一模一样** ✓）----
     func build_sources_into(HBox row) {
-        Array[Array[string]] srcs = eng.sources()
+        Array[eng.SourceInfo] srcs = eng.sources()
         for srcs to s {
-            string id = s[0]
-            string name = s[1]
-            bool avail = s[2] == "1"
-            string note = s[3]
+            string id = s.id
+            string name = s.name
+            bool avail = s.available
+            string note = s.note
             // ★ 勾选记忆（2026-10-08 ✓）：存过就按存的来 ✓
             //   · `wantSourcesSet == false` = **从没存过** ⇒ 出厂默认"可用即勾" ✓
             //   · 存过 ⇒ 只勾当时勾过的那几个；**不可用的音源一律强制不勾** ✓（哪怕文件里勾着 ✗）
@@ -980,7 +980,7 @@ export struct SearchPage {
                 want = false
                 for wantSources to w { if w == id { want = true } }
             }
-            CheckBox box = SDL3.createCheckBox({text: name, checked: want, enabled: avail, font_size: 13, tip: note})
+            CheckBox box = SDL3.createCheckBox({text: name, checked: want, enabled: avail, font_size: 12, tip: note})
             // 勾选变化：落盘记住（点搜索时仍会现取一遍 ⇒ 两不冲突 ✓）
             box.on_change(func(bool v) {
                 stateLbl.set_text("音源勾选已记住（下次启动照旧）")
@@ -997,18 +997,20 @@ export struct SearchPage {
 
     // ---- ③ 操作行：下载勾选 / 下载选中行 / 歌词开关 / 分组（全选·全不选）/ 已选统计 ----
     func make_action_row(): HBox {
-        var row3 = SDL3.createHBox({h: 32, pad_x: 0, pad_y: 0, spacing: 8})
-        dlCheckedBtn = SDL3.createButton({w: 140, h: 32, text: "下载勾选", type: "success", font_size: 14})
+        var row3 = SDL3.createHBox({h: 28, pad_x: 0, pad_y: 0, spacing: 6})
+        dlCheckedBtn = SDL3.createButton({w: 128, h: 26, text: "下载勾选", type: "success", font_size: 12})
+        ui.btn_success(dlCheckedBtn)
         dlCheckedBtn.set_tip("下载列表里勾选的歌曲（默认不勾选，挑几首再下）；一首都没勾也能点 —— 会打开（空的）下载窗口，可看「历史」")
         dlCheckedBtn.on_click(func() { if dlChecked != null { dlChecked() } })
         // ★ 2026-10-10（用户口径）：开局就**可点**（不必等搜索结果）—— 空任务照样把窗口开出来 ✓
         dlCheckedBtn.set_enabled(true)
-        row3.add(dlCheckedBtn, {grow: 0, shrink: 0, basis: 140, align: 3})
-        dlSelBtn = SDL3.createButton({w: 120, h: 32, text: "下载选中行", font_size: 14})
+        row3.add(dlCheckedBtn, {grow: 0, shrink: 0, basis: 128, align: 3})
+        dlSelBtn = SDL3.createButton({w: 112, h: 26, text: "下载选中行", font_size: 12})
+        ui.btn_success(dlSelBtn)
         dlSelBtn.set_tip("下载表格里当前选中的行（Ctrl/Shift 可多选）")
         dlSelBtn.on_click(func() { if dlSelected != null { dlSelected() } })
         dlSelBtn.set_enabled(false)
-        row3.add(dlSelBtn, {grow: 0, shrink: 0, basis: 120, align: 3})
+        row3.add(dlSelBtn, {grow: 0, shrink: 0, basis: 112, align: 3})
         // 歌词开关：紧跟在两个下载按钮后面（它是"下载"的选项，语义上属于下载这一组），
         // 后面用一条竖线把"下载动作"与"表格选择"分开，避免三类控件挤成一团（2026-10-07 调整 ✓）
         //   ★ 它由**宿主**建（值来自设置 ✓ 见 run() 里的 lyricBox.set_checked ✓），本页只摆+接线 ✓
@@ -1026,20 +1028,23 @@ export struct SearchPage {
         //     `get_w()`，而 HBox 的 `w` 默认 **300**（不是内容宽 ✗）⇒ 不给就白占 300-176=124px，
         //     把它后面的「已选 N / M 首」顶到**行中间**（左侧本该 8px，实测 148px ✗）
         //     （176 = padX14 + 全选70 + spacing8 + 全不选70 + padX14 ✓）
-        var selGroup = SDL3.createHBox({w: 176, h: 32, pad_x: 14, pad_y: 0, spacing: 8})
-        selAllBtn = SDL3.createButton({w: 70, h: 32, text: "全选", font_size: 14})
+        var selGroup = SDL3.createHBox({w: 160, h: 28, pad_x: 14, pad_y: 0, spacing: 8})
+        selAllBtn = SDL3.createButton({w: 62, h: 26, text: "全选", font_size: 12})
+        ui.btn_soft(selAllBtn)
         selAllBtn.on_click(func() { table.check_all(); update_count(); SDL3.markFrameRedraw() })
-        selGroup.add(selAllBtn, {grow: 0, shrink: 0, basis: 70, align: 3})
-        selNoneBtn = SDL3.createButton({w: 70, h: 32, text: "全不选", font_size: 14})
+        selGroup.add(selAllBtn, {grow: 0, shrink: 0, basis: 62, align: 3})
+        selNoneBtn = SDL3.createButton({w: 62, h: 26, text: "全不选", font_size: 12})
+        ui.btn_soft(selNoneBtn)
         selNoneBtn.on_click(func() { table.uncheck_all(); update_count(); SDL3.markFrameRedraw() })
-        selGroup.add(selNoneBtn, {grow: 0, shrink: 0, basis: 70, align: 3})
+        selGroup.add(selNoneBtn, {grow: 0, shrink: 0, basis: 62, align: 3})
         row3.add(selGroup, {grow: 0, shrink: 0, align: 3})
         //   ⚠ 这个统计标签**别给 grow:1**（2026-10-09）：grow:1 让它的盒子吃掉整行剩余宽度，
         //     而 Label 的 `align` 是**锚点**语义（`drawX = x`，右对齐会画到盒子左边界去 ✗
         //     见 sdl_label 的"普通绘制"分支）⇒ 盒子一大，文字就**浮在行中间**（实测 x=793，
         //     行尾白留 180px ✗）。改成紧跟「全不选」当一句**说明**：定长时 75px、变长时往右长
         //     （右边本来就是空的 ✓）⇒ 既不浮，也绝不会被裁 ✓
-        countLbl = SDL3.createLabel({text: "已选 0 / 0 首", font_size: 13})
+        countLbl = SDL3.createLabel({text: "已选 0 / 0 首", font_size: 12, text_color: ui.tx_stat()})
+        ui.reg_label(countLbl, "stat")
         row3.add(countLbl, {grow: 0, shrink: 1, align: 2})
         return row3
     }
@@ -1048,21 +1053,25 @@ export struct SearchPage {
     //   只看**显示**：输入即过滤；空格分隔多词是 AND；支持 `歌手:xxx` / `专辑:xxx` / `歌名:xxx`
     //   ⚠ 改变筛选**保留已勾选**（按 songs 下标记住再勾回去）——否则打一个字勾选就全清，很难用 ✗
     func make_filter_row(): HBox {
-        var row = SDL3.createHBox({h: 30, pad_x: 0, pad_y: 0, spacing: 8})
-        row.add(SDL3.createLabel({text: "筛选", font_size: 13}), {grow: 0, shrink: 0, align: 1})
-        filterEdit = SDL3.createEdit({w: 320, h: 28, font_size: 12,
+        var row = SDL3.createHBox({h: 26, pad_x: 0, pad_y: 0, spacing: 6})
+        Label filtLbl = SDL3.createLabel({text: "筛选", font_size: 12, text_color: ui.tx_sub()})
+        ui.reg_label(filtLbl, "sub")
+        row.add(filtLbl, {grow: 0, shrink: 0, align: 1})
+        filterEdit = SDL3.createEdit({w: 320, h: 24, font_size: 12, radius: 7,
             placeholder: "输入歌名 / 歌手 / 专辑…",
-            bg_color: #FFFFFFFF, border: true, border_color: #C9CDD6FF,
+            placeholder_color: #7E93B0FF,
             tip: "按歌名 / 歌手 / 专辑过滤；空格分隔多个词（都要命中）；可写 歌手:周杰伦、专辑:xxx、歌名:xxx"})
+        ui.style_edit(filterEdit)
         filterReady = true
         filterEdit.on_change(func() { refill_keep_checks() })
         row.add(filterEdit, {grow: 1, shrink: 1, align: 3})
-        Button clr = SDL3.createButton({w: 72, h: 28, text: "清除筛选", type: "dark", font_size: 12})
+        Button clr = SDL3.createButton({w: 66, h: 24, text: "清除筛选", type: "dark", font_size: 11})
+        ui.btn_secondary(clr)
         clr.on_click(func() {
             filterEdit.set_text("")
             refill_keep_checks()
         })
-        row.add(clr, {grow: 0, shrink: 0, basis: 72, align: 3})
+        row.add(clr, {grow: 0, shrink: 0, basis: 66, align: 3})
         return row
     }
 
@@ -1106,16 +1115,18 @@ export struct SearchPage {
             // ★ 图标列（2026-10-08 ✓）：框架的 `image_col` = 把该列画成 **[图标 + 文字]** ✓
             //   ⇒ 图标自然落在**歌名前** ✓（列 1 = 歌名；列 0 是勾选列 ✓ 见 check_col ✓）
             //   18px 图标 + 6px 间距：row_h=26 下看着正好，也不挤掉歌名的地方 ✓
-            image_col: 1, image_size: 20, image_gap: 6,
+            image_col: 1, image_size: 16, image_gap: 5,
             // ★ 默认图标（2026-10-08 框架新增 ✓）：每行都用它 ⇒ **不必逐行 set_row_image** ✗
             //   先前必须每次 set_rows 后重贴（`set_rows` 会清 rowImages ✗ 见 fill_table 的历史注释 ✓）
             //   ⇒ 现在一次给、永不掉 ✓
             image_path: rowIcon,
             // ★ 2026-10-20：排序**保留** —— 表格已提供 `source_row(显示行) → 数据行` 映射，
             //   播放/右键/勾选/下载全走这层，不会再"点 A 放 B" ✓（见 search_page 各访问器 ✓）
-            sortable: true, zebra: true, item_h: 28, header_h: 32, font_size: 14,
+            sortable: true, zebra: true, item_h: 22, header_h: 26, font_size: 13,
+            radius: 10,
+            // ★ v25：表格配色交给主题（深色墨蓝 / 浅色晨雾）
             multi_select: true,
-            empty_text: "还没有结果 —— 在上面输入歌名 / 歌手，打字即搜"
+            empty_text: "还没有结果 —— 输入关键词后回车搜索"
         })
         table.on_check(func(int col, Array[int] checked) { update_count() })
         table.on_select(func(int row) { dlSelBtn.set_enabled(row >= 0) })
@@ -1138,10 +1149,13 @@ export struct SearchPage {
 
     // ---- ⑤ 状态行（宿主要用它写别的信息 ⇒ 走 status_label() ✓）----
     func make_status_row(): HBox {
-        var statusRow = SDL3.createHBox({h: 24, pad_x: 0, pad_y: 0, spacing: 12})
-        stateLbl = SDL3.createLabel({text: "就绪", font_size: 13})
+        var statusRow = SDL3.createHBox({h: 20, pad_x: 0, pad_y: 0, spacing: 10})
+        stateLbl = SDL3.createLabel({text: "就绪", font_size: 12, text_color: ui.tx_status()})
+        ui.reg_label(stateLbl, "status")
         statusRow.add(stateLbl, {grow: 1, shrink: 1, align: 1})
-        statusRow.add(SDL3.createLabel({text: "双击 = 播放（可边下边播）· 右键 = 更多", font_size: 12}), {grow: 0, shrink: 0, align: 2})
+        Label tipLbl = SDL3.createLabel({text: "双击 = 播放（可边下边播）· 右键 = 更多", font_size: 11, text_color: ui.tx_hint()})
+        ui.reg_label(tipLbl, "hint")
+        statusRow.add(tipLbl, {grow: 0, shrink: 0, align: 2})
         return statusRow
     }
 }

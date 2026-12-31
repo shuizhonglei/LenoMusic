@@ -22,6 +22,7 @@ import times
 import "Crypto" as crypto
 import "WebNet" as net
 import "crypto_math.leno" as cm      // ★ 2026-11-09：大整数工具（与 netease_crypto 共用一份）
+import "./netcfg.leno" as netcfg   // ★ 2026-12-28：TLS 策略收敛
 
 use net.(Response, HttpClient)
 
@@ -188,7 +189,7 @@ export func registerqimei(): string {
     HttpClient client = net.createClient()
     defer client.close()   // 2026-10-31：任何出口都关（中途抛异常也不漏 ffi 回调槽位）
     if not client.isOk() { return "" }
-    client.setSSLVerify(false, false)
+    netcfg.harden(client)
     client.setTimeout(20000)
     client.replaceHeaders([
         "Host: api.tencentmusic.com",

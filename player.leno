@@ -1,8 +1,10 @@
 // ⚠ import 必须放在**文件最前面**（在用到模块之前 ✗ —— 本文件先前把它们放在分隔注释之后，
 //   后来新增的"歌词解析"用到 `strings` 就报"模块未导入"了 ✓ 2026-10-08 挪到顶上 ✓）
 import dirs
+import "./timeouts.leno" as tmo        // ★ 2026-12-28：超时常量单一来源
 import files
 import strings
+import times
 import "Music" as audio
 import "./parsing.leno" as parsing
 use audio.Sound
@@ -562,6 +564,10 @@ export const LOOP_ONE = 2        // 单曲循环
 //   ★ 2026-10-11：由 2 改成 **1**（= 每拍都探），见 tick_wait 的注释
 const int WAIT_PROBE_TICKS = 1
 
+// ★ 2026-12-31：本地 Sound 缓存上限（收藏列表一般几十首；流式 Sound 内存小，50 首可接受）。
+//   超过时淘汰最旧（LRU）。
+const int SOUND_CACHE_MAX = 50
+
 export struct Player {
     Array[string] list               // 播放列表（**文件全路径**，已按文件名排序 ✓）—— 宿主没喂队列时的老口径
     // ===== ★ 播放队列（2026-10-09，移植自二创 LenoMusic-main ✓）=====
@@ -583,6 +589,13 @@ export struct Player {
     int loopMode = 1                 // LOOP_ALL（列表循环；字段默认值只能是字面量 ✗ ⇒ 不写常量名 ✓）
                                      //   0=LOOP_OFF / 1=LOOP_ALL / 2=LOOP_ONE（见上面三个 export const ✓）
     Sound? sound = null
+    // ★ 2026-12-31 切歌卡顿根治：Sound 对象缓存。miniaudio 的 ma_dll_sound_create 首次打开文件会
+    //   扫描整个文件（算时长/总帧数供 seek），磁盘读 + 解码定位耗时 1~7 秒；第二次因系统文件缓存才快。
+    //   这里把"不在播放的本地 Sound"缓存起来，切回听过的歌直接复用，不再重复 createSound。
+    //   只缓存"备用"对象，当前正在播的 Sound 永远不在缓存里（避免销毁时双重 uninit）。
+    Array[string] soundCachePaths = []   // 缓存的本地文件路径（与 soundCacheObjs 平行）
+    Array[Sound] soundCacheObjs = []     // 缓存的 Sound 对象（LRU，索引 0 最旧）
+    string curSoundPath = ""             // 当前 sound 的本地路径；空 = 边下边播临时对象
     string err = ""                  // 最近一次失败原因（无声卡 / 文件坏 ⇒ 界面要能说清 ✓）
     int endedCount = 0               // 自检计数：一共自动推进过几次 ✓
 
@@ -636,6 +649,7 @@ export struct Player {
     int lrcMtime = -1                // 上次读的那份的**修改时间**（文件被覆盖/晚到时靠它发现 ✓）
     int lrcSize = -1                 // 以及**大小**（mtime 秒级粒度、同秒覆盖会漏 ✗ 靠它兜住 ✓）
     bool lrcTried = false
+    int lrcNextMs = 0                // ★ 2026-12-28：ensure_lrc 的 stat 节流截止时刻（毫秒；见 ensure_lrc）
 
     // ---- 扫描状态（★ 2026-10-18：改成**边扫边显示** ✓）----
     //   为什么要改：下载目录一大（几千首）时，原先 `scan()` 把 listdir + 插入排序一口气做完才返回
@@ -917,7 +931,7 @@ export struct Player {
             err = ""
             string lp = local_at(i)
             if lp != "" and files.exists(lp) {
-                return open_local(lp)          // ★ 已下载 ⇒ 直接播本地文件（不必再下 ✓）
+                return open_local(lp)           // ★ 已下载 ⇒ 直接播本地文件（不必再下 ✓）
             }
             // ★ 没下载 ⇒ 边下边播：求宿主把整首**顺序追加写**到目标文件（take_stream_request 取走 ✓）
             //   此刻还不知道总时长 ⇒ streamDur 先留 0，等 Sound 建起来按文件头补上 ✓（见 try_open_stream）
@@ -942,21 +956,51 @@ export struct Player {
 
     // 直接开一个本地文件发声（已下载的曲子 / 老口径的列表项都走它 ✓）
     func open_local(string path): bool {
-        var s = audio.createSound(path)
-        if not s.isInit() {
-            // ⚠ 这里**不销毁**旧对象（打开失败时把原来的留着更稳；引擎引用计数也别掉到 0 ✓）
-            playing = false
-            err = "打不开这首音频（文件坏了？或本机没有可用的音频设备）"
-            return false
+        Sound s
+        int ci = _cache_index(path)
+        if ci >= 0 {
+            // ★ 缓存命中：复用已创建的 Sound，秒开（避免 ma_dll_sound_create 首次全文件扫描 1~7 秒）
+            s = soundCacheObjs[ci]
+            soundCachePaths.remove(ci)
+            soundCacheObjs.remove(ci)
+            s.stop()
+            s.seek(0.0)
+        } else {
+            s = audio.createSound(path)
+            if not s.isInit() {
+                // ⚠ 这里**不销毁**旧对象（打开失败时把原来的留着更稳；引擎引用计数也别掉到 0 ✓）
+                playing = false
+                err = "打不开这首音频（文件坏了？或本机没有可用的音频设备）"
+                return false
+            }
         }
         s.setVolume(effective_volume())
         s.setLooping(false)          // 单曲循环由本文件的规则管 ⇒ 不用引擎的 looping ✓
         s.play()
-        swap_sound(s)                // ★ 先建好新的，再销毁旧的（见 swap_sound 的注释 ✓）
+        swap_sound(s, true, path)    // ★ 换新：旧的本地 Sound 入缓存复用，边下边播临时对象才销毁
         playing = true
         err = ""
         openTicks = 0                            // 开起来了 ⇒ 自愈计时归零 ✓
         return true
+    }
+
+    // ★ 2026-12-31：缓存查找（按本地文件路径，命中返回下标，否则 -1）
+    func _cache_index(string path): int {
+        int i = 0
+        while i < soundCachePaths.len() {
+            if soundCachePaths[i] == path { return i }
+            i = i + 1
+        }
+        return -1
+    }
+
+    // ★ 2026-12-31：LRU 淘汰（只淘汰缓存里的"备用"对象，当前正在播的不在缓存，无双重 uninit）
+    func _trim_cache() {
+        while soundCacheObjs.len() > SOUND_CACHE_MAX {
+            soundCacheObjs[0].uninit()
+            soundCachePaths.remove(0)
+            soundCacheObjs.remove(0)
+        }
     }
 
     // ★★ 换音频对象：**先把新的建好、再销毁旧的** —— 让 miniaudio 引擎的引用计数**永不掉到 0** ✓
@@ -965,10 +1009,22 @@ export struct Player {
     //     ⇒ 引擎一关，下次 `createSound` 就得**重新打开音频设备**（实测几百毫秒）⇒ 每次"停下等缓冲 → 重建"
     //     都会静音一下 ✗（切歌、边下边播续播都中招 ✓）
     //   现在：旧对象一直留到新对象建好之后才销毁 ⇒ 引用计数在切换过程中始终 ≥ 1 ⇒ 引擎常驻 ✓
-    func swap_sound(Sound s) {
+    //   ★ 2026-12-31 改：旧对象**不再一律销毁** —— 本地 Sound 入缓存复用（治切歌卡顿），
+    //     只有边下边播的临时对象才销毁。curSoundPath 记录"当前 sound 是不是本地、路径是什么"。
+    func swap_sound(Sound s, bool isLocal, string localPath) {
         Sound? old = sound
         sound = s
-        if old != null { old?.uninit() }
+        if old != null {
+            if curSoundPath == "" {
+                old?.uninit()                       // 旧的是边下边播临时对象 ⇒ 销毁
+            } else {
+                // 旧的本地 Sound 入缓存（LRU）
+                soundCachePaths.add(curSoundPath)
+                if old is Sound => o { soundCacheObjs.add(o) }
+                _trim_cache()
+            }
+        }
+        if isLocal { curSoundPath = localPath } else { curSoundPath = "" }
     }
 
     // 播放 / 暂停 切换（暂停 = stop，位置保留 ✓；恢复 = play ✓）
@@ -1028,10 +1084,16 @@ export struct Player {
         }
         // ⚠ 声没建起来（流还在等首片）⇒ 拦下来：别去 seek 上一首那个对象 ✗（见字段处 ⚠）
         if sound == null or (streaming and not streamOpened) { return false }
+        // ★ 2026-12-25 修：暂停中拖进度 ⇒ 停在新位置等用户点播放，别自作主张开播 ✓
+        bool wasPlaying = playing
         bool ok = sound.seek(s)
         if ok {
-            sound?.resume()
-            playing = true
+            if wasPlaying {
+                sound?.resume()
+                playing = true
+            } else {
+                sound?.pause()
+            }
         }
         return ok
     }
@@ -1059,11 +1121,6 @@ export struct Player {
         if v < 0.0 { v = 0.0 }
         if v > 1.0 { v = 1.0 }
         volume = v
-        sound?.setVolume(effective_volume())
-    }
-
-    func set_muted(bool m) {
-        muted = m
         sound?.setVolume(effective_volume())
     }
 
@@ -1148,6 +1205,12 @@ export struct Player {
     //     这两种情况，用"哪首"当键都判不出来 ✗
     func ensure_lrc() {
         string p = lrc_path()
+        // ★ 2026-12-28：节流 —— tick_lrc 在 33ms 动画帧里会调 lyric_index / lyric_progress / lyric_count /
+        //   lyric_time 多次，旧逻辑每次 ensure_lrc 都 dirs.stat（播放时约 150 次 stat / 秒）。
+        //   同曲同路径已读过时，最多每 500ms 才 stat 一次（换曲 / 首次仍立即检查）。
+        bool same = (p == lrcFor) and lrcTried
+        if same and _int(times.ms()) < lrcNextMs { return }
+        lrcNextMs = _int(times.ms()) + 500
         // ★★ 文件**变了**也要重读（2026-10-08 实测踩到）：只按"路径"判断是不够的 ✗
         //    场景：重新「下载歌词」会把同名文件**覆盖**成逐字版 ✓ 而路径没变
         //    ⇒ 不重读就一直用着旧的**纯 LRC**（没有逐字时间 ⇒ 卡拉OK一格格不动 ✓ 用户截图就是这个 ✓）
@@ -1181,15 +1244,6 @@ export struct Player {
                 }
             }
         }
-    }
-
-    // 给界面直接喂 ListBox 的歌词行（没歌词 ⇒ 一句说明，别给空表 ✗）
-    func lyric_lines(): Array[string] {
-        ensure_lrc()
-        if lrc.texts.len() == 0 {
-            return ["（这首没有歌词 —— 下载时勾上「同时下载歌词」就能带上）"]
-        }
-        return lrc.texts
     }
 
     // 歌词用的"对齐时刻"（= 播放位置 − 偏移 ✓）
@@ -1322,7 +1376,12 @@ export struct Player {
             if index >= 0 and index < qLocal.len() { qLocal[index] = path }   // 记成本地已有 ✓
         }
         streamGot = streamTotal
-        if waiting { resume_at(waitPos); return }   // 等待中 ⇒ 缓冲肯定够了 ⇒ 立刻续播 ✓
+        if waiting {                                // 等待中 ⇒ 缓冲肯定够了 ⇒ 立刻续播 ✓
+            if playing { resume_at(waitPos); return }
+            // ★ 2026-12-25 修：用户已暂停 ⇒ 只把声停在原处，绝不自动恢复播放 ✓
+            prepare_paused_stream(waitPos)
+            return
+        }
         // ★ 2026-10-10 修：**正在播**也必须重建一次 —— 手里那个 Sound 可能还是"文件只下到
         //   一半时建的"，只播得动**旧长度** ✗（"下完 + 改名"那条路本来就会重建 ✓ 见 stream_switched，
         //   这里是**没改名**那条路的补漏 ✓）；不重建就会播到旧末尾、被 tick 当成"放完"切下一首 ✗✗
@@ -1388,14 +1447,16 @@ export struct Player {
         }
         float d = s.getDuration()
         if d > 0.0 { streamDur = d }
+        // ★ 2026-12-25 修：用户在首片落盘前就按了暂停 ⇒ 只把声建好、不自动开播（别把 playing 改回 true ✗）
+        bool wantPlay = playing
         s.setVolume(effective_volume())
         s.setLooping(false)
-        s.play()
-        swap_sound(s)                            // ★ 先建后销（见 swap_sound ✓）——这里会顺手销毁
-                                                 //   上一首那个已停的 Sound ✓（引擎引用始终 ≥1 ✓）
+        if wantPlay { s.play() }
+        else if shadowPos > 0.0 { s.seek(shadowPos) }
+        swap_sound(s, false, "")                 // ★ 边下边播临时对象；旧的本地入缓存、旧临时才销毁
         streamOpened = true                      // ★ 本次流的声**建起来了**（后面都用它判 ✓）
         streamBuiltBytes = streamGot              // ★ 记下"这个 Sound 是按多少字节建的"（见字段处 ⚠ ✓）
-        playing = true
+        if wantPlay { playing = true }
         err = ""
         openTicks = 0
     }
@@ -1410,7 +1471,7 @@ export struct Player {
         waitTicks = 0
         lastGot = streamGot
         waiting = true
-        playing = true
+        // ★ 2026-12-25 修：不在这里改 playing —— 暂停中拖进度时保持暂停，等缓冲好了也不自动开播 ✓
         sound?.stop()                            // 停止发声（进度条位置由 position() 返回 waitPos ✓）
     }
 
@@ -1465,11 +1526,33 @@ export struct Player {
         s.setLooping(false)
         if pos > 0.0 { s.seek(pos) }
         s.play()
-        swap_sound(s)                            // ★ 先建后销：引擎在切换中始终活着（见 swap_sound ✓）
+        swap_sound(s, false, "")                 // ★ 边下边播临时对象；旧的本地入缓存、旧临时才销毁
         streamOpened = true                      // ★ 声重建好了（见字段处 ⚠ ✓）
         streamBuiltBytes = streamGot              // ★ 同上：这个 Sound 只覆盖到"当前已下"的字节 ✓
         playing = true
         err = ""
+        openTicks = 0
+    }
+
+    // ★ 2026-12-25：暂停状态下把流的声音对象建好、停到 pos 处（不播放）
+    //   用处：等待缓冲/改名时用户按了暂停 ⇒ 结束后仍保持暂停，点播放从原位置续播 ✓
+    func prepare_paused_stream(float pos) {
+        streamOpened = false
+        waiting = false
+        waitPos = pos
+        shadowPos = pos
+        playing = false
+        if streamPath == "" { return }
+        var s = audio.createSound(streamPath)
+        if not s.isInit() { return }
+        float d = s.getDuration()
+        if d > 0.0 { streamDur = d }
+        s.setVolume(effective_volume())
+        s.setLooping(false)
+        if pos > 0.0 { s.seek(pos) }
+        swap_sound(s, false, "")                 // ★ 边下边播临时对象；旧的本地入缓存、旧临时才销毁
+        streamOpened = true
+        streamBuiltBytes = streamGot
         openTicks = 0
     }
 
@@ -1508,7 +1591,9 @@ export struct Player {
                 waitTicks = 0
             }
         } else {
-            waiting = false                    // 用户暂停着 ⇒ 保持静音（点播放会走"本地文件"那条 ✓）
+            // ★ 2026-12-25 修：暂停着 ⇒ 声音对象已松手，重建一个"停着"的并停到原位置，
+            //   这样点播放走 sound.resume() 从原处续播 ✓（否则会退回 play_index 从头播 ✗）
+            prepare_paused_stream(pos)
         }
     }
 
@@ -1551,7 +1636,7 @@ export struct Player {
             //   约每 1 秒按**影子位置**重开一次：文件还在长、以及已经下完两种都能救回来 ✓
             if streaming and streamPath != "" {
                 openTicks = openTicks + 1
-                if openTicks >= 8 {
+                if openTicks >= tmo.STREAM_REOPEN_TICKS {
                     openTicks = 0
                     resume_at(shadowPos)
                 }
@@ -1590,11 +1675,24 @@ export struct Player {
     func close_sound() {
         if sound != null { sound?.uninit() }
         sound = null
+        curSoundPath = ""                     // ★ 当前 sound 已销毁 ⇒ 清"本地路径"标记
+    }
+
+    // ★ 2026-12-31：清空 Sound 缓存并销毁全部备用对象（close 时调，防句柄泄漏）
+    func _clear_sound_cache() {
+        int i = 0
+        while i < soundCacheObjs.len() {
+            soundCacheObjs[i].uninit()
+            i = i + 1
+        }
+        soundCachePaths = []
+        soundCacheObjs = []
     }
 
     func close() {
         stop()
         reset_stream()
         close_sound()
+        _clear_sound_cache()                  // ★ 清缓存，释放全部备用 Sound（引擎引用归零 → 关引擎）
     }
 }

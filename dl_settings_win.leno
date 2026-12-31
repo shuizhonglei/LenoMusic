@@ -19,6 +19,7 @@ import "./dl_window.leno" as dlw
 import "./dl_settings.leno" as cfg
 import "./dl_history.leno" as hist      // ★ 2026-12-02：批量改名走历史记录（见 rename_files）
 import "./dl_engine.leno" as eng       // 文件名顺序 / 历史 label → 基名
+import "./ui_theme.leno" as ui          // ★ v24：深空极光按钮 / 弹窗样式
 use SDL3.(Window, OverlayDialog, Label, Button, SpinBox, CheckBox, Edit, HBox, VBox, ComboBox, ScrollView)
 use cfg.DlSettings
 
@@ -61,10 +62,31 @@ func clear_cache(string d): int {
 // 单例浮层（见文件头：只创建一次，body 每次重建）
 OverlayDialog? gDlg = null
 bool gOpen = false
+// ★ v25：主题下拉的当前选择（提到模块级，避免 build_body 局部变量过多 + 闭包捕获过多）
+ComboBox? gThemeBox = null
+int gThemeSel = 0
+
+// 主题下拉行（单独成函数：减 build_body 的局部变量压力）
+func build_theme_row(DlSettings cur): HBox {
+    var row = SDL3.createHBox({h: 30, pad_x: 0, pad_y: 0, spacing: 8})
+    row.add(SDL3.createLabel({text: "界面主题（保存后立即生效）", font_size: 12}), {grow: 1, shrink: 1, align: 1})
+    int sel0 = 0
+    if cur.theme == "light" { sel0 = 1 } eif cur.theme == "system" { sel0 = 2 }
+    gThemeSel = sel0
+    ComboBox tb = SDL3.createComboBox({w: 170, h: 26, font_size: 12, item_h: 24, radius: 7,
+        selected: sel0,
+        items: ["深色（深空极光）", "浅色（晨雾极光）", "跟随系统"],
+        tip: "深色=深空极光；浅色=晨雾极光；跟随系统=自动检测 Windows 明暗并联动切换；全屏歌词/MV 保持深色沉浸风格"})
+    tb.on_change(func(int idx) { gThemeSel = idx })
+    gThemeBox = tb
+    row.add(tb, {grow: 0, shrink: 0, basis: 170, align: 3})
+    return row
+}
 
 func ensure_overlay(Window parent): OverlayDialog {
     if gDlg is OverlayDialog => d { return d }
-    OverlayDialog d = SDL3.createOverlayDialog({w: 600, h: 470, title: "设置", title_size: 14, scrim: 60})
+    // ★ v25：不写显式配色 ⇒ 由 OverlayDialog.applyTheme 按当前主题给（深色 bgAlt / 浅色白卡片）
+    OverlayDialog d = SDL3.createOverlayDialog({w: 560, h: 430, title: "设置", title_size: 14, scrim: 110, radius: 14})
     // ✕ / ESC / 点遮罩 ⇒ 统一走这里（取消；下次还能再开 ✓）
     d.on_close(func() { gOpen = false })
     parent.addOverlayDialog(d)
@@ -82,84 +104,78 @@ export func show_settings_overlay(Window parent, string defaultCache, func(DlSet
     SDL3.markFrameRedraw()
 }
 
+// 把滚动区 + 底部按钮行挂到设置浮层正文（独立函数：绕开 build_body 栈槽过多时内联 Dict 被当成 object 的问题）
+func attach_settings_body(VBox body, ScrollView sv, HBox btnRow) {
+    body.add(sv, {grow: 1, shrink: 1, align: 3})
+    body.add(btnRow, {grow: 0, shrink: 0, align: 3})
+}
+
 // 画设置内容（每次打开重建 ⇒ 数值永远是最新的 ✓）
 // ★ 2026-12-07：正文放 ScrollView、按钮固定底部 —— 跟随系统字体缩放后（125% / 150%）
 //   本来会把说明行和按钮挤在一起 ✗；现在内容多了就滚，按钮永远点得到 ✓
 func build_body(Window parent, string defaultCache, OverlayDialog ov, func(DlSettings):void onSaved): VBox {
-    int dw = 600
-    int dh = 430                              // 正文区高（卡片 470 = 标题行 40 + 正文 430）
-    var body = SDL3.createVBox({x: 0, y: 0, w: dw - 4, h: dh, pad_x: 16, pad_y: 8, spacing: 8})
-    ScrollView sv = SDL3.createScrollView({w: dw - 32, h: 340, border: false, bar_w: 8.0,
-                                           bg_color: #00000000})
-    var root = SDL3.createVBox({x: 0, y: 0, w: dw - 52, h: 1, pad_x: 4, pad_y: 0, spacing: 6})
-    float wrapW = _float(dw - 76)             // 折行宽度（滚动条 + 两侧 pad 扣掉 ✓）
+    int dw = 560
+    int dh = 390                              // 正文区高（卡片 470 = 标题行 40 + 正文 430）
+    var body = SDL3.createVBox({x: 0, y: 0, w: dw - 4, h: dh, pad_x: 14, pad_y: 6, spacing: 6})
+    ScrollView sv = SDL3.createScrollView({w: dw - 32, h: 300, border: false, bar_w: 8.0})
+    ui.scroll_clear(sv)                       // ★ v25：透明底（applyTheme 会改成 t.bg，换肤后由 ui 重放）
+    var root = SDL3.createVBox({x: 0, y: 0, w: dw - 52, h: 1, pad_x: 4, pad_y: 0, spacing: 4})
+    float wrapW = _float(dw - 74)             // 折行宽度（滚动条 + 两侧 pad 扣掉 ✓）
     DlSettings cur = cfg.load()
 
     // ---- 并行下载线程数（**多首歌同时下**）----
-    var row1 = SDL3.createHBox({h: 34, pad_x: 0, pad_y: 0, spacing: 10})
-    row1.add(SDL3.createLabel({text: "并行下载线程数（多首歌同时下）", font_size: 13}), {grow: 1, shrink: 1, align: 1})
-    SpinBox spin = SDL3.createSpinBox({w: 96, h: 30, min: cfg.WORKERS_MIN, max: cfg.WORKERS_MAX, step: 1,
-                               value: cur.workers, int_mode: true, font_size: 13})
+    var row1 = SDL3.createHBox({h: 30, pad_x: 0, pad_y: 0, spacing: 8})
+    row1.add(SDL3.createLabel({text: "并行下载线程数（多首歌同时下）", font_size: 12}), {grow: 1, shrink: 1, align: 1})
+    SpinBox spin = SDL3.createSpinBox({w: 92, h: 26, min: cfg.WORKERS_MIN, max: cfg.WORKERS_MAX, step: 1,
+                               value: cur.workers, int_mode: true, font_size: 12})
     spin.set_tip("同时下几首：1–" + _str(cfg.WORKERS_MAX) + "。太大只会互相抢带宽，还可能被服务端限流")
     row1.add(spin, {grow: 0, shrink: 0, basis: 96, align: 3})
     root.add(row1, {grow: 0, shrink: 0, align: 3})
 
     // ---- 默认带歌词（启动时套到工具栏那个勾选框上 ✓）----
-    CheckBox lyr = SDL3.createCheckBox({text: "默认同时保存歌词（.lrc）", checked: cur.lyric, font_size: 13})
+    CheckBox lyr = SDL3.createCheckBox({text: "默认同时保存歌词（.lrc）", checked: cur.lyric, font_size: 12})
     root.add(lyr, {grow: 0, shrink: 0, align: 1})
 
-    // ---- 封面下载 / 内嵌（★ 2026-12-25，参考 Aria；所有音源都支持封面）----
-    CheckBox ckCover = SDL3.createCheckBox({text: "同时下载封面（同名 .jpg）", checked: cur.cover, font_size: 13})
-    ckCover.set_tip("下载音频时尽量取专辑封面存到音频旁（同名 .jpg）；所有音源都支持；取不到就跳过，不影响下载")
-    root.add(ckCover, {grow: 0, shrink: 0, align: 1})
-    CheckBox ckEmbed = SDL3.createCheckBox({text: "把封面与歌词内嵌进音频文件", checked: cur.embed, font_size: 13})
-    ckEmbed.set_tip("MP3 写 ID3v2（APIC 封面 + USLT 歌词）、FLAC 写 VORBIS_COMMENT + PICTURE；其它格式跳过。会改写音频文件本体")
-    root.add(ckEmbed, {grow: 0, shrink: 0, align: 1})
-
-    // ---- 系统托盘（★ 2026-12-26；托盘在**启动时**创建 ⇒ 改动重启后生效 ✓）----
-    CheckBox ckTray = SDL3.createCheckBox({text: "启用系统托盘（图标 + 菜单）", checked: cur.trayEnabled, font_size: 13})
-    ckTray.set_tip("启动时创建托盘图标：右键弹菜单（显示主窗口 / 打开下载窗口 / 退出）；改动重启后生效")
-    root.add(ckTray, {grow: 0, shrink: 0, align: 1})
-    CheckBox ckCloseTray = SDL3.createCheckBox({text: "关闭时最小化到托盘（而不退出）", checked: cur.closeToTray, font_size: 13})
-    ckCloseTray.set_tip("点 ✕ 时窗口收进托盘而不是退出程序（需启用托盘；托盘创建失败时自动退回退出）；改动重启后生效")
-    root.add(ckCloseTray, {grow: 0, shrink: 0, align: 1})
-
     // ---- 下载文件名顺序（★ 2026-12-02，用户反馈）----
-    var rowName = SDL3.createHBox({h: 34, pad_x: 0, pad_y: 0, spacing: 10})
-    rowName.add(SDL3.createLabel({text: "下载文件名顺序", font_size: 13}), {grow: 1, shrink: 1, align: 1})
-    ComboBox nameBox = SDL3.createComboBox({w: 170, h: 30, font_size: 13, item_h: 26,
+    var rowName = SDL3.createHBox({h: 30, pad_x: 0, pad_y: 0, spacing: 8})
+    rowName.add(SDL3.createLabel({text: "下载文件名顺序", font_size: 12}), {grow: 1, shrink: 1, align: 1})
+    // ★ v25：下拉框不再传显式色（传了会被框架记为"显式色"、换肤时不跟随）⇒ 全部走主题字段
+    ComboBox nameBox = SDL3.createComboBox({w: 170, h: 26, font_size: 12, item_h: 24, radius: 7,
         selected: (if cur.nameorder == "artist_name" then 1 else 0),
         items: ["歌名 - 歌手", "歌手 - 歌名"],
         tip: "对**新下载**生效；已下载的文件可用右边的「批量改名」"})
     rowName.add(nameBox, {grow: 0, shrink: 0, basis: 170, align: 3})
-    Button renameBtn = SDL3.createButton({w: 110, h: 30, text: "批量改名…", type: "dark", font_size: 12})
+    Button renameBtn = SDL3.createButton({w: 110, h: 26, text: "批量改名…", type: "dark", font_size: 12})
+    ui.btn_secondary(renameBtn)
     renameBtn.set_tip("把**历史记录里**的已下载文件改成上面选的顺序（同名 .lrc / .lrcx 一起改）")
     rowName.add(renameBtn, {grow: 0, shrink: 0, basis: 110, align: 3})
     root.add(rowName, {grow: 0, shrink: 0, align: 3})
 
     // ---- 界面字号（★ 2026-12-02：小屏/笔记本）----
-    var rowFont = SDL3.createHBox({h: 34, pad_x: 0, pad_y: 0, spacing: 10})
-    rowFont.add(SDL3.createLabel({text: "界面字号（重启后生效）", font_size: 13}), {grow: 1, shrink: 1, align: 1})
+    var rowFont = SDL3.createHBox({h: 30, pad_x: 0, pad_y: 0, spacing: 8})
+    rowFont.add(SDL3.createLabel({text: "界面字号（重启后生效）", font_size: 12}), {grow: 1, shrink: 1, align: 1})
     int fsel = 1
     if cur.fontscale <= 95 { fsel = 0 } eif cur.fontscale >= 108 { fsel = 2 }
-    ComboBox fontBox = SDL3.createComboBox({w: 170, h: 30, font_size: 13, item_h: 26,
+    ComboBox fontBox = SDL3.createComboBox({w: 170, h: 26, font_size: 12, item_h: 24, radius: 7,
         selected: fsel,
         items: ["小（90%）", "标准（100%）", "大（115%）"],
         tip: "实际字号 = 系统缩放 × 这里的比例（跟随系统显示缩放 / Windows 文本大小）；改完重启应用生效"})
     rowFont.add(fontBox, {grow: 0, shrink: 0, basis: 170, align: 3})
     root.add(rowFont, {grow: 0, shrink: 0, align: 3})
     // 当前系统缩放（方便用户知道"标准 100%"已经跟着系统放大了 ✓）
-    // ★ 2026-12-25（高分屏适配）：显示缩放走框架密度层（getUIScale），Windows「文本大小」走 getSystemFontScale
-    int sysPct = _int(SDL3.getUIScale() * SDL3.getSystemFontScale() * 100.0 + 0.5)
+    int sysPct = _int(SDL3.getSystemFontScale() * 100.0 + 0.5)
     root.add(SDL3.dialogLabel("系统缩放：" + _str(sysPct) + "%（自动跟随；上面选的是相对系统的倍数）", 11),
              {grow: 0, shrink: 0, align: 0})
 
+    // ---- ★ v25：界面主题（深色 / 浅色 / 跟随系统；保存后立即生效，不重启）----
+    root.add(build_theme_row(cur), {grow: 0, shrink: 0, align: 3})
+
     // ---- 歌词模式（原文 / 译文 / 双语）----
-    var rowLyric = SDL3.createHBox({h: 34, pad_x: 0, pad_y: 0, spacing: 10})
-    rowLyric.add(SDL3.createLabel({text: "歌词保存方式", font_size: 13}), {grow: 1, shrink: 1, align: 1})
+    var rowLyric = SDL3.createHBox({h: 30, pad_x: 0, pad_y: 0, spacing: 8})
+    rowLyric.add(SDL3.createLabel({text: "歌词保存方式", font_size: 12}), {grow: 1, shrink: 1, align: 1})
     int lsel = 0
     if cur.lyricmode == "orig" { lsel = 1 } eif cur.lyricmode == "trans" { lsel = 2 }
-    ComboBox lyricBox = SDL3.createComboBox({w: 210, h: 30, font_size: 13, item_h: 26,
+    ComboBox lyricBox = SDL3.createComboBox({w: 210, h: 26, font_size: 12, item_h: 24, radius: 7,
         selected: lsel,
         items: ["双语（原文 + 译文）", "只要原文", "只要译文"],
         tip: "网易云 / 酷我支持译文；其它源没有译文时按原文保存"})
@@ -167,17 +183,22 @@ func build_body(Window parent, string defaultCache, OverlayDialog ov, func(DlSet
     root.add(rowLyric, {grow: 0, shrink: 0, align: 3})
 
     // ---- 试听（边下边播）缓存目录 ----
-    root.add(SDL3.createLabel({text: "试听缓存目录（边下边播的文件放这里，和手动下载分开）", font_size: 13}),
+    root.add(SDL3.createLabel({text: "试听缓存目录（边下边播的文件放这里，和手动下载分开）", font_size: 12}),
              {grow: 0, shrink: 0, align: 0})
-    var rowCache = SDL3.createHBox({h: 32, pad_x: 0, pad_y: 0, spacing: 8})
+    var rowCache = SDL3.createHBox({h: 28, pad_x: 0, pad_y: 0, spacing: 6})
     string shown = if cur.cachedir != "" then cur.cachedir else defaultCache
-    Edit cacheEdit = SDL3.createEdit({text: shown, w: 300, h: 28, font_size: 12,
+    Edit cacheEdit = SDL3.createEdit({text: shown, w: 300, h: 24, font_size: 12, radius: 7,
                                  tip: "留空 = 跟随输出目录下的 试听缓存；也可以选别的目录（如 D:\\LenoMusicCache）"})
+    ui.style_edit(cacheEdit)
     rowCache.add(cacheEdit, {grow: 1, shrink: 1, align: 3})
     Button pickBtn = SDL3.createButton({w: 76, h: 28, text: "选择…", type: "dark", font_size: 12})
     Button defBtn = SDL3.createButton({w: 60, h: 28, text: "默认", type: "dark", font_size: 12})
     Button openBtn = SDL3.createButton({w: 60, h: 28, text: "打开", type: "dark", font_size: 12})
     Button clearBtn = SDL3.createButton({w: 60, h: 28, text: "清空", type: "dark", font_size: 12})
+    ui.btn_secondary(pickBtn)
+    ui.btn_secondary(defBtn)
+    ui.btn_secondary(openBtn)
+    ui.btn_danger(clearBtn)
     openBtn.set_tip("在文件管理器里打开当前缓存目录")
     clearBtn.set_tip("删除缓存目录里的文件（不动手动下载目录）")
     rowCache.add(pickBtn, {grow: 0, shrink: 0, basis: 76, align: 3})
@@ -198,9 +219,12 @@ func build_body(Window parent, string defaultCache, OverlayDialog ov, func(DlSet
     root.add(note, {grow: 0, shrink: 0, align: 0})
 
     // ---- 按钮行（固定在滚动区下方 ✓）----
-    Button resetBtn = SDL3.createButton({w: 100, h: 32, text: "恢复默认", type: "dark", font_size: 13})
-    Button cancelBtn = SDL3.createButton({w: 90, h: 32, text: "取消", type: "dark", font_size: 13})
-    Button okBtn = SDL3.createButton({w: 90, h: 32, text: "保存", type: "primary", font_size: 13})
+    Button resetBtn = SDL3.createButton({w: 100, h: 28, text: "恢复默认", type: "dark", font_size: 12})
+    Button cancelBtn = SDL3.createButton({w: 90, h: 28, text: "取消", type: "dark", font_size: 12})
+    Button okBtn = SDL3.createButton({w: 90, h: 28, text: "保存", type: "primary", font_size: 12})
+    ui.btn_secondary(resetBtn)
+    ui.btn_secondary(cancelBtn)
+    ui.btn_primary(okBtn)
     var btnRow = SDL3.dialogButtonRow([resetBtn, cancelBtn, okBtn], 10)
 
     // 选择缓存目录 / 恢复默认（默认 = 跟随输出目录下的 试听缓存 ✓）
@@ -247,13 +271,11 @@ func build_body(Window parent, string defaultCache, OverlayDialog ov, func(DlSet
         DlSettings d = new DlSettings()
         spin.set_value(_float(d.workers))
         lyr.set_checked(d.lyric)
-        ckCover.set_checked(d.cover)
-        ckEmbed.set_checked(d.embed)
-        ckTray.set_checked(d.trayEnabled)
-        ckCloseTray.set_checked(d.closeToTray)
         nameBox.set_selected(0)
         fontBox.set_selected(1)
         lyricBox.set_selected(0)
+        gThemeSel = 0
+        if gThemeBox is ComboBox => tb0 { tb0.set_selected(0) }
         cacheEdit.set_text(defaultCache)
         note.set_text("已填回默认值（点「保存」才写盘）")
         SDL3.markFrameRedraw()
@@ -279,10 +301,6 @@ func build_body(Window parent, string defaultCache, OverlayDialog ov, func(DlSet
         DlSettings s = cfg.load()
         s.workers = cfg.clamp_workers(_int(spin.get_text()))
         s.lyric = lyr.is_checked()
-        s.cover = ckCover.is_checked()
-        s.embed = ckEmbed.is_checked()
-        s.trayEnabled = ckTray.is_checked()
-        s.closeToTray = ckCloseTray.is_checked()
         // 缓存目录：等于默认值 ⇒ 存 ""（跟随输出目录；以后改输出目录缓存也跟着走 ✓）
         string cd = cacheEdit.get_text().trim()
         if cd == defaultCache { cd = "" }
@@ -296,6 +314,9 @@ func build_body(Window parent, string defaultCache, OverlayDialog ov, func(DlSet
         int li = lyricBox.get_selected()
         if li < 0 or li >= lmodes.len() { li = 0 }
         s.lyricmode = cfg.clamp_lyricmode(lmodes[li])
+        Array[string] tmodes = ["dark", "light", "system"]
+        if gThemeSel < 0 or gThemeSel >= tmodes.len() { gThemeSel = 0 }
+        s.theme = cfg.clamp_theme(tmodes[gThemeSel])
         if cfg.save(s) {
             eng.set_name_order(s.nameorder)      // 新下载立即按新顺序落盘 ✓
             eng.set_lyric_mode(s.lyricmode)      // 歌词模式同理（下一首生效）✓
@@ -309,7 +330,6 @@ func build_body(Window parent, string defaultCache, OverlayDialog ov, func(DlSet
         }
     })
     sv.set_content(root)
-    body.add(sv, {grow: 1, shrink: 1, align: 3})
-    body.add(btnRow, {grow: 0, shrink: 0, align: 3})
+    attach_settings_body(body, sv, btnRow)
     return body
 }

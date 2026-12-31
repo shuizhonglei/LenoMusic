@@ -16,6 +16,7 @@ import files
 import "WebNet" as net
 import "./yinyueku_core.leno" as yyk
 import "./netease_lyric.leno" as netlyric   // 复用"按时间戳并译文"（同一形态 ⇒ 不再抄一份 ✓）
+import "./netcfg.leno" as netcfg   // ★ 2026-12-28：TLS 策略收敛
 
 use net.(HttpClient)
 use net.(Response)
@@ -38,7 +39,7 @@ export func fetchlyric(string songid): string {
     client.setUserAgent(yyk.useragent())
     client.replaceHeaders(yyk.headers())
     client.setTimeout(20000)
-    client.setSSLVerify(false, false)
+    netcfg.harden(client)
     string out = ""
     try {
         string body = net.formEncode({"types": "lyric", "id": lyricid, "source": usrc, "song": sid, "sign": sign})

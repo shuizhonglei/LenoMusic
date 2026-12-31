@@ -1,0 +1,32 @@
+{
+  "captured_at_utc": "2026-12-28T00:35:17Z",
+  "query": "晴天",
+  "files": {
+    "migu_search.json": "https://c.musicapp.migu.cn/MIGUM2.0/v1.0/content/search_all.do?text=%E6%99%B4%E5%A4%A9&pageNo=1&pageSize=5&searchSwitch=%7B%22song%22%3A1%2C%22album%22%3A0%2C%22singer%22%3A0%2C%22tagSong%22%3A0%2C%22mvSong%22%3A0%2C%22bestShow%22%3A1%2C%22songlist%22%3A0%7D",
+    "migu_listen.json": "https://app.u.nf.migu.cn/pc/strategy/pc/listen/v2.0?contentId=600913000007163534&copyrightId=60054704101&resourceType=2&netType=01&toneFlag=PQ&scene=",
+    "mv_netease_search.json": "https://music.163.com/api/cloudsearch/pc?csrf_token=&s=%E6%99%B4%E5%A4%A9&type=1004&offset=0&limit=5",
+    "mv_netease_detail.json": "https://music.163.com/api/mv/detail?id=14514682",
+    "mv_kugou_search.json": "http://mobilecdn.kugou.com/api/v3/search/mv?keyword=%E6%99%B4%E5%A4%A9&page=1&pagesize=5",
+    "mv_kugou_detail.json": "http://m.kugou.com/app/i/mv.php?cmd=100&ismp3=0&hash=3b1f32c55f9774501794213c09168a18",
+    "mv_bili_search.json": "https://api.bilibili.com/x/web-interface/search/type?search_type=video&keyword=%E6%99%B4%E5%A4%A9&page=1",
+    "mv_bili_view.json": "https://api.bilibili.com/x/web-interface/view?bvid=BV1BZbSzZEGT",
+    "mv_bili_playurl.json": "https://api.bilibili.com/x/player/playurl?bvid=BV1BZbSzZEGT&cid=31268997329&qn=64&fnval=1&platform=html5&high_quality=1",
+    "mv_toutiao_search.html": "https://so.toutiao.com/search?keyword=%E6%99%B4%E5%A4%A9&pd=video",
+    "mv_toutiao_detail.json": "https://m.toutiao.com/i7723220083761332746/info/",
+    "mv_toutiao_play.json": "https://vod.bytedanceapi.com/?<GetPlayInfoToken>",
+    "fsbg_ne_artist.json": "https://music.163.com/api/search/get/web?s=%E5%91%A8%E6%9D%B0%E4%BC%A6&type=100&limit=5&offset=0",
+    "fsbg_ne_cover.json": "https://music.163.com/api/cloudsearch/pc?csrf_token=&s=%E6%99%B4%E5%A4%A9%20%E5%91%A8%E6%9D%B0%E4%BC%A6&type=1&offset=0&limit=5",
+    "fsbg_bing.html": "https://www.bing.com/images/search?q=%E6%99%B4%E5%A4%A9%20%E5%91%A8%E6%9D%B0%E4%BC%A6%20%E6%AD%8C%E6%9B%B2%20%E6%84%8F%E5%A2%83%20%E5%A3%81%E7%BA%B8&form=HDRSC2&first=1&qft=%2Bfilterui%3Aimagesize-wallpaper"
+  },
+  "migu_listen_pick": {
+    "content_id": "600913000007163534",
+    "copyright_id": "60054704101",
+    "name": "晴天 (Live)",
+    "duration": "249"
+  },
+  "netease_mv_id": "14514682",
+  "kugou_mv_hash": "3b1f32c55f9774501794213c09168a18",
+  "bilibili_bvid": "BV1BZbSzZEGT",
+  "bilibili_cid": "31268997329",
+  "toutiao_gid": "7723220083761332746"
+}

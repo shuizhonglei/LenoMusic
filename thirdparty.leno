@@ -30,8 +30,11 @@
 //   直接 GET 会把整个 flac 拉进内存 ✗ ⇒ 临时关掉跟随、读完立刻恢复（见 redirecttarget ✓）
 import jsons
 import strings
+import times
 import "WebNet" as net
 import "./kuwo_core.leno" as kuwo     // 复用 extfromurl（直链后缀 → 扩展名；一处定义 ✓）
+import "./netcfg.leno" as netcfg      // ★ 2026-12-28：TLS 策略收敛（默认校验证书，见 netcfg 文件头）
+import "./common_util.leno" as util   // ★ 2026-12-28：totalfromrange 单一实现
 
 use net.(Response, HttpClient)
 
@@ -66,30 +69,13 @@ export func haitangwwyurl(string songid, string level): string {
 export func useragent(): string { return UA }
 
 // ==================== 体积探测 ====================
-// "bytes 0-0/186980254" 里的总长；拿不到 ⇒ -1
-//   ⚠ 与 dl_engine 里那份同口径（那边是文件私有）——改动要一起改
-func totalfromrange(string cr): int {
-    if cr == "" { return -1 }
-    int slash = strings.find(cr, "/")
-    if slash < 0 { return -1 }
-    string tail = cr.slice(slash + 1, cr.len()).trim()
-    if tail == "" or tail == "*" { return -1 }
-    for tail.byte_len() to i {
-        var b = tail.byte(i)
-        if b is int {
-            if b < 48 or b > 57 { return -1 }
-        }
-    }
-    return _int_or(tail, -1)
-}
-
 // 直链的真实体积（接口没自报时用）；探不到 ⇒ 0
 //   ★ 走**调用方的客户端**（不是每次新建）：libcurl 会**复用同源连接** ⇒ 同一 CDN 的第 2 条起
 //     省掉一次 TLS 握手（实测阶段 B 由 ~8.1 s 降到 ~5 s ✓）；探测只发 **HEAD**（不动头表 ✓），
 //     少数 CDN 不支持 HEAD 才退到 `Range`（那一步换**临时客户端** ⇒ 绝不污染调用方的头表 ✗）
 //   ★ 先 HEAD 最省：QQ/网易/酷狗 CDN 实测都回 Content-Length ✓
 //   ★ 2026-10-09 起**导出**：给"官方接口没给体积"的行逐首补体积用 ✓
-//     —— 别再抄第三份（`dl_engine` 里那份 `totalfromrange` 已经是历史遗留的重复 ✗）
+//     —— 别再抄第三份（统一用 `common_util.totalfromrange` ✓）
 export func remotelen(HttpClient client, string url): int {
     if not client.isOk() { return 0 }
     int n = 0
@@ -111,12 +97,12 @@ export func remotelen(HttpClient client, string url): int {
     if not tmp.isOk() { return 0 }
     tmp.setUserAgent(UA)
     tmp.setTimeout(20000)
-    tmp.setSSLVerify(false, false)
+    netcfg.harden(tmp)
     try {
         tmp.replaceHeaders(["Range: bytes=0-0"])
         Response r2 = tmp.head(url)
         if r2.statusCode == 206 {
-            n = totalfromrange(r2.getHeader("content-range"))
+            n = util.totalfromrange(r2.getHeader("content-range"))
         } else if r2.statusCode == 200 {
             n = _int_or(r2.getHeader("content-length"), 0)
         }
@@ -211,46 +197,182 @@ export func parsehaitangw(string body): string {
 //     两种都正确（省掉的是"用尽之后还逐首去撞"的那一串无用请求 ✓）
 var wynoflac = false
 
+// ★ 2026-12-28：失败分类与端点级快速降级
+//   三类失败：限流 / 无版权（含档位不支持）/ 网络。界面据此提示换源或稍后重试 ✓
+//   ★ 2026-12-28 运行实测修订：失败计数改为**按端点独立**。
+//     原先全局计数 + 全局冷却：qinglvai 一条 TLS 握手失败会在 5 个档位上连记 5 次，
+//     一首歌就把全部第三方接口（含可用的 vkeys / baka / haitangw）一起冷却 30s ✗
+//     现在每个端点各自连续失败 3 次才冷却该端点，其余端点不受影响 ✓
+export const FAIL_RATE = "限流"
+export const FAIL_RIGHTS = "无版权"
+export const FAIL_NET = "网络"
+const FAIL_STREAK_LIMIT = 3         // 同一端点连续失败 3 次 ⇒ 该端点进入冷却，避免拖慢整轮搜索
+const COOLDOWN_MS = 30000           // 冷却 30 秒后自动恢复
+
+// 端点标识（各自独立统计）
+export const EP_QINGLVAI = "qinglvai"
+export const EP_HAITANGW_WY = "haitangw_wy"
+export const EP_VKEYS = "vkeys"
+export const EP_BAKA = "baka"
+
+var gFailKind = ""
+Dict[string, int] gEpStreak = {}   // 端点 → 连续失败次数
+Dict[string, int] gEpUntil = {}    // 端点 → 冷却截止（ms）
+var gWynoflacDate = ""
+
+export func fail_kind(string code, bool isNet): string {
+    if code == "42903" or code == "429" or code == "403" { return FAIL_RATE }
+    if code == "40012" or code == "404" or code == "40013" { return FAIL_RIGHTS }
+    if isNet { return FAIL_NET }
+    return ""
+}
+
+// 端点是否可用：冷却期已过 ⇒ 自动清零恢复
+export func ep_healthy(string ep): bool {
+    var u = gEpUntil[ep]
+    if u == null { return true }
+    int until = _int(u)
+    if until <= 0 { return true }
+    if _int(times.ms()) < until { return false }
+    gEpUntil[ep] = 0
+    gEpStreak[ep] = 0
+    return true
+}
+
+// 只记最近失败分类（界面展示用）
+export func note_fail(string kind) {
+    if kind == "" { return }
+    gFailKind = kind
+}
+
+// 某个端点失败一次（一次 resolve 内同一端点只记一次，避免逐档重试被重复计数）
+export func ep_note_fail(string ep, string kind) {
+    if kind == "" { kind = FAIL_NET }
+    gFailKind = kind
+    int n = 1
+    var v = gEpStreak[ep]
+    if v != null { n = _int(v) + 1 }
+    gEpStreak[ep] = n
+    if n >= FAIL_STREAK_LIMIT { gEpUntil[ep] = _int(times.ms()) + COOLDOWN_MS }
+}
+
+// 端点成功：清该端点连续失败计数（保留 gFailKind 供本轮搜索结束时的状态栏展示）
+export func note_ok() {
+}
+
+export func ep_note_ok(string ep) {
+    gEpStreak[ep] = 0
+    gEpUntil[ep] = 0
+    note_ok()
+}
+
+export func reset_fail() { gFailKind = "" }
+
+export func last_fail(): string { return gFailKind }
+
+// 所有端点都在冷却期 ⇒ 整条第三方通路暂不可用（任一健康即返回 true）
+export func thirdparty_healthy(): bool {
+    Array[string] eps = [EP_QINGLVAI, EP_HAITANGW_WY, EP_VKEYS, EP_BAKA]
+    for eps to ep {
+        if ep_healthy(ep) { return true }
+    }
+    return false
+}
+
+// 42903 是**按 IP 按天**的游客配额：按天重置标记，跨天自动恢复无损尝试 ✓
+func flac_quota_exhausted(): bool {
+    string today = _str(times.now() / 86400)
+    if gWynoflacDate != today {
+        gWynoflacDate = ""
+        wynoflac = false
+    }
+    return wynoflac
+}
+
 // 网易：qinglvai（真 flac）→ haitangw（320k mp3 兜底）
 //   id 用**数字 songid**（不是原唱/翻唱之分，接口只认 id ✓）
 export func neteaseurl(HttpClient client, string songid): Array[string] {
-    for NETEASE_LEVELS to lv {
-        if wynoflac { break }              // 配额已用尽 ⇒ 直接走下面那条 mp3 兜底 ✓
-        string api = qinglvaiurl(songid, lv)
-        Response resp = client.get(api)
-        if not resp.ok() { continue }
-        Array[string] p = parseqinglvai(resp.body)
-        if p.len() == 0 { continue }
-        // 42903 = 游客每日 3 首用尽 ⇒ 记下来（后面每首都能省掉这一串请求 ✓）+ 直接走 mp3 兜底
-        if p[2] == "42903" {
-            wynoflac = true
-            break
+    // ★ 2026-12-28：整个函数包 try —— client.get / jsons.decode 抛异常只当"这条通路拿不到"，
+    //   不让异常把 probe 线程打崩（旧逻辑无保护，单行异常会让整条阶段 B 线程进 error 态）
+    if not thirdparty_healthy() { return [] }
+    try {
+        // ① qinglvai（真 flac）：端点冷却期或当日配额用尽 ⇒ 整段跳过，直接走 mp3 兜底
+        if ep_healthy(EP_QINGLVAI) and not flac_quota_exhausted() {
+            int qlvFails = 0
+            string qlvKind = ""
+            for NETEASE_LEVELS to lv {
+                if flac_quota_exhausted() { break }    // 当日配额已用尽 ⇒ 直接走下面那条 mp3 兜底 ✓
+                string api = qinglvaiurl(songid, lv)
+                Response resp = client.get(api)
+                if not resp.ok() {
+                    // 同一主机的连接层失败（TLS/超时/5xx）换档也没用 ⇒ 记一次并跳出
+                    qlvFails = 1
+                    qlvKind = FAIL_NET
+                    break
+                }
+                Array[string] p = parseqinglvai(resp.body)
+                if p.len() == 0 { continue }
+                // 42903 = 游客每日 3 首用尽 ⇒ 记下来 + 归类「限流」+ 直接走 mp3 兜底
+                if p[2] == "42903" {
+                    wynoflac = true
+                    gWynoflacDate = _str(times.now() / 86400)
+                    ep_note_fail(EP_QINGLVAI, FAIL_RATE)
+                    qlvFails = 0
+                    break
+                }
+                if p[2] != "0" { qlvFails = qlvFails + 1; qlvKind = fail_kind(p[2], false); continue }   // 其余业务码换下一档 ✓
+                ep_note_ok(EP_QINGLVAI)
+                return payload(client, p[0], _int_or(p[1], 0))
+            }
+            if qlvFails > 0 { ep_note_fail(EP_QINGLVAI, qlvKind) }
         }
-        if p[2] != "0" { continue }        // 其余业务码（如 40012 该档不支持）⇒ 换下一档 ✓
-        return payload(client, p[0], _int_or(p[1], 0))
+        // ② mp3 兜底（**会降档** ⇒ ext 按直链后缀如实回填 ✓）
+        if ep_healthy(EP_HAITANGW_WY) {
+            Response h = client.get(haitangwwyurl(songid, "jymaster"))
+            if h.ok() {
+                string link = parsehaitangw(h.body)
+                if link != "" { ep_note_ok(EP_HAITANGW_WY); return payload(client, link, 0) }
+                ep_note_fail(EP_HAITANGW_WY, FAIL_RIGHTS)
+            } else {
+                ep_note_fail(EP_HAITANGW_WY, FAIL_NET)
+            }
+        }
+        return []
+    } catch e {
+        util.ignore(e, "netease thirdparty")
+        note_fail(FAIL_NET)     // 异常不归罪具体端点，只记最近失败分类
+        return []
     }
-    // mp3 兜底（**会降档** ⇒ ext 按直链后缀如实回填 ✓）
-    Response h = client.get(haitangwwyurl(songid, "jymaster"))
-    if h.ok() {
-        string link = parsehaitangw(h.body)
-        if link != "" { return payload(client, link, 0) }
-    }
-    return []
 }
 
 // QQ：vkeys（臻品母带 → HQ 逐级降）→ baka meting 兜底
 //   mid 用 **songmid**（专辑 mid / media_mid 都不行 —— 见 qq_core 头部 ✓）
 export func qqurl(HttpClient client, string mid): Array[string] {
-    for QQ_QUALITIES to q {
-        string api = vkeysurl(mid, q)
-        Response resp = client.get(api)
-        if not resp.ok() { continue }
-        string link = parsevkeys(resp.body)
-        if link != "" { return payload(client, link, 0) }
+    // ★ 2026-12-28：同 neteaseurl，整个函数包 try（网络/解析异常只当拿不到，不崩 probe 线程）
+    if not thirdparty_healthy() { return [] }
+    try {
+        if ep_healthy(EP_VKEYS) {
+            int vkFails = 0
+            for QQ_QUALITIES to q {
+                string api = vkeysurl(mid, q)
+                Response resp = client.get(api)
+                if not resp.ok() { vkFails = 1; break }   // 连接层失败换档无意义
+                string link = parsevkeys(resp.body)
+                if link != "" { ep_note_ok(EP_VKEYS); return payload(client, link, 0) }
+            }
+            if vkFails > 0 { ep_note_fail(EP_VKEYS, FAIL_NET) }
+        }
+        if ep_healthy(EP_BAKA) {
+            string link2 = redirecttarget(client, bakametingurl("tencent", mid, "999000"))
+            if link2 != "" { ep_note_ok(EP_BAKA); return payload(client, link2, 0) }
+            ep_note_fail(EP_BAKA, FAIL_NET)
+        }
+        return []
+    } catch e {
+        util.ignore(e, "qq thirdparty")
+        note_fail(FAIL_NET)
+        return []
     }
-    string link2 = redirecttarget(client, bakametingurl("tencent", mid, "999000"))
-    if link2 != "" { return payload(client, link2, 0) }
-    return []
 }
 
 // 酷狗：baka meting（上游 `_parsewithbakaapi` 同款端点 ✓）
@@ -258,11 +380,21 @@ export func qqurl(HttpClient client, string mid): Array[string] {
 //   ★ br 要**多试几个**：实测同一个 hash，`br=2000` 会回 502（该档没有）、`br=999000` 却正常 302 ✓
 //     ⇒ 逐个降档试（与上游"逐档降"是同一个思路 ✓）
 export func kugouurl(HttpClient client, string hash): Array[string] {
-    for KUGOU_BRS to br {
-        string link = redirecttarget(client, bakametingurl("kugou", hash, br))
-        if link != "" { return payload(client, link, 0) }
+    if not thirdparty_healthy() { return [] }
+    try {
+        if ep_healthy(EP_BAKA) {
+            for KUGOU_BRS to br {
+                string link = redirecttarget(client, bakametingurl("kugou", hash, br))
+                if link != "" { ep_note_ok(EP_BAKA); return payload(client, link, 0) }
+            }
+            ep_note_fail(EP_BAKA, FAIL_NET)
+        }
+        return []
+    } catch e {
+        util.ignore(e, "kugou thirdparty")
+        ep_note_fail(EP_BAKA, FAIL_NET)
+        return []
     }
-    return []
 }
 
 // ==================== 对外唯一出口 ====================

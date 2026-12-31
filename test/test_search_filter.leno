@@ -16,9 +16,11 @@ func check(string name, bool ok) {
 }
 
 main() {
-    // 行布局：[id, 歌名, 歌手, 专辑, 时长, 格式, 大小文本, 字节数, 音源, 直链]
-    Array[string] r = ["id1", "晴天", "周杰伦", "叶惠美", "", "mp3", "3 MB", "3000000"]
-    Array[string] r2 = ["id2", "Blue Bird", "Ikimono Gakari", "Single", "", "flac", "30 MB", "30000000"]
+    // ★ v29：统一用 SongRow 结构体
+    srow.SongRow r = new srow.SongRow(id = "id1", name = "晴天", artist = "周杰伦", album = "叶惠美",
+        ext = "mp3", sizetext = "3 MB", bytes = 3000000, src = "kuwo")
+    srow.SongRow r2 = new srow.SongRow(id = "id2", name = "Blue Bird", artist = "Ikimono Gakari", album = "Single",
+        ext = "flac", sizetext = "30 MB", bytes = 30000000, src = "netease")
 
     check("空词 = 全部", srow.match_filter(r, ""))
     check("只有空格 = 全部", srow.match_filter(r, "   "))

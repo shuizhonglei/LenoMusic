@@ -116,6 +116,25 @@ main() {
     checkeq("haitangw 的 \"None\" 占位 -> 空串（不能当下得了）", tp.parsehaitangw(RAW_HAITANGW_NONE), "")
     checkeq("haitangw 出错码 -> 空串", tp.parsehaitangw(RAW_HAITANGW_ERR), "")
 
+    // ---- ⑥ 端点级失败隔离（★ 2026-12-28 运行实测修订）----
+    //   原先全局计数：qinglvai 一条 TLS 失败在 5 个档位连记 5 次，一首歌就把 vkeys/baka/haitangw 一起冷却 ✗
+    check("初始：qinglvai 健康", tp.ep_healthy(tp.EP_QINGLVAI))
+    tp.ep_note_fail(tp.EP_QINGLVAI, tp.FAIL_NET)
+    tp.ep_note_fail(tp.EP_QINGLVAI, tp.FAIL_NET)
+    check("连续失败 2 次仍健康（未到阈值 3）", tp.ep_healthy(tp.EP_QINGLVAI))
+    tp.ep_note_fail(tp.EP_QINGLVAI, tp.FAIL_NET)
+    check("连续失败 3 次 -> qinglvai 冷却", not tp.ep_healthy(tp.EP_QINGLVAI))
+    check("  vkeys 不受影响（端点级隔离）", tp.ep_healthy(tp.EP_VKEYS))
+    check("  baka 不受影响", tp.ep_healthy(tp.EP_BAKA))
+    check("  haitangw 不受影响", tp.ep_healthy(tp.EP_HAITANGW_WY))
+    check("  last_fail 记为网络", tp.last_fail() == tp.FAIL_NET)
+    tp.ep_note_ok(tp.EP_VKEYS)
+    check("vkeys 成功清零不影响 qinglvai 的冷却", not tp.ep_healthy(tp.EP_QINGLVAI))
+    tp.ep_note_fail(tp.EP_VKEYS, tp.FAIL_RATE)
+    check("失败分类：限流", tp.last_fail() == tp.FAIL_RATE)
+    tp.reset_fail()
+    check("reset_fail 清空展示分类", tp.last_fail() == "")
+
     print("")
     print("通过 " + _str(passed) + " 项，失败 " + _str(failed) + " 项")
     print(if failed == 0 then "=== 全部通过 ===" else "=== 有失败  ===")

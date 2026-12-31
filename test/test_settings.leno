@@ -6,10 +6,15 @@
 // ⚠ 会真写配置文件（用户配置目录：Windows `%APPDATA%` / Linux `$XDG_CONFIG_HOME` 下的
 //   `LenoMusicDl/settings.json`）：**测完把原值写回去**，不留痕 ✓
 //   （这也是"配置坏了不该让应用起不来"的另一面：读写必须真的经过文件系统才算测过 ✓）
+import dirs
 import "../dl_settings.leno" as cfg
 use cfg.DlSettings
 
 main() {
+    // ★ 2026-12-28：测试隔离到临时目录（不碰真实 %APPDATA%\LenoMusicDl；_env 写模式）
+    string tdir = dirs.join(_tmpdir(), "lenomusic_test_settings")
+    dirs.mkdir_p(tdir)
+    _env("LENOMUSIC_DATA_DIR", tdir)
     print("=== 设置读写（真文件）===")
     print("   " + cfg.store_path())
 
@@ -146,18 +151,22 @@ main() {
     assert_eq(cfg.save(cd0), true)
     assert_eq(cfg.load().cachedir, "")
 
-    // ---- 封面下载 / 内嵌（★ 2026-12-25）----
-    //   默认：封面开、内嵌关（老配置文件没有这两个键 ⇒ 保持默认 ✓）
-    DlSettings cov0 = new DlSettings()
-    assert_eq(cov0.cover, true)
-    assert_eq(cov0.embed, false)
-    DlSettings cov1 = new DlSettings()
-    cov1.cover = false
-    cov1.embed = true
-    assert_eq(cfg.save(cov1), true)
-    DlSettings covb = cfg.load()
-    assert_eq(covb.cover, false)
-    assert_eq(covb.embed, true)
+    // ---- ★ v25：界面主题持久化（dark / light / system；脏值回落 dark）----
+    DlSettings thDef = new DlSettings()
+    assert_eq(thDef.theme, "dark")                 // 默认深色（与 v24 观感一致）
+    DlSettings th1 = new DlSettings()
+    th1.theme = "light"
+    assert_eq(cfg.save(th1), true)
+    assert_eq(cfg.load().theme, "light")
+    th1.theme = "system"
+    assert_eq(cfg.save(th1), true)
+    assert_eq(cfg.load().theme, "system")
+    th1.theme = "neon-rainbow"                     // 脏值：落盘前钳回 dark
+    assert_eq(cfg.save(th1), true)
+    assert_eq(cfg.load().theme, "dark")
+    assert_eq(cfg.clamp_theme("light"), "light")
+    assert_eq(cfg.clamp_theme("system"), "system")
+    assert_eq(cfg.clamp_theme(""), "dark")
 
     // 还原用户原来的设置（字段级 ✓；因为不补写 sources 键，默认行为也不会被改掉 ✓）
     cfg.save(keep)

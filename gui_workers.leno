@@ -1,0 +1,26 @@
+// gui_workers.leno — 线程入口包装（★ 2026-12-28：#23 大文件拆分）
+// 从 musicdl_gui.leno 迁出，仅依赖 dl_engine / songrow，保持入口函数集中、便于统一看线程数。
+
+import "./dl_engine.leno" as eng
+import "./songrow.leno" as srow
+
+export func search_src_worker(string src, string keyword, int limit, any ch): Array[srow.SongRow] {
+    return eng.search_source(src, keyword, limit, ch)
+}
+
+export func probe_worker(Array[srow.SongRow] rows): Array[srow.SongRow] {
+    // ★ 2026-10-20：每片 15s 总预算 —— 第三方接口挂起时不能把整轮搜索拖成几十秒 ✗
+    //   （没探到的行默认隐藏，但搜索页有「显示未找到直链」可以看全部 ✓）
+    return eng.probe_rows_budget(rows, 15000)
+}
+
+// "逐首补体积"的并行度 —— 搜索阶段 B 用它（**同一套口径** ✓）。
+//   ★ 2026-10-11：常量搬到 `dl_engine.leno`（`eng.PROBE_THREADS` ✓）—— 搜索页拆出去后，
+//     两个页面都要它 ⇒ 再留一份在本文件就是两处定义、迟早写岔 ✗（实测数据随常量一起搬过去了 ✓）
+//   实测（4 源 × 10 条，40 行 / 约 23 行真去问接口）：串行 ~26 s → 5 路 ~9.0 s → **8 路 ~5.6 s**
+
+// 下载窗口（dl_window.leno）的"开始"也走这个入口 —— 起线程由本文件定时器接手 ✓
+//   shard / nshards = 本 worker 领第几份 / 共几份（**多首歌并行**，切法见 dl_engine.dl_entry_shard ✓）
+export func dl_worker_shard(Array[srow.SongRow] jobs, string outdir, any ch, any cmd, Array[string] flags, int shard, int nshards): Array[string] {
+    return eng.dl_entry_shard(jobs, outdir, ch, cmd, flags, shard, nshards)
+}

@@ -1,0 +1,319 @@
+// fs_sys_hide.leno — 全屏自动隐藏态的**系统级**图标隐藏（Windows）
+//
+// 为什么需要这一层（2026-12-29 用户反馈）：
+//   原来的 fsUiHidden 只在应用自己的 overlay 里跳过药丸/控制条绘制，并把光标样式从"手型"
+//   改成"箭头"；但**鼠标指针本身**和**搜狗输入法的状态栏/托盘图标**都是系统级窗口/光标，
+//   不受应用绘制影响，进入隐藏状态后依然浮在全屏画面上。
+//
+// 本模块负责（仅在隐藏/恢复**切换**时做一次枚举，隐藏态 500ms 低频兜底，不每帧调 Win32）：
+//   1. 鼠标指针：SDL3.hideCursor() + user32.ShowCursor(FALSE)（循环直到计数 < 0）
+//      + SetCursor(NULL)；隐藏期间 fs_update_cursor 反复调用 keep_cursor_hidden() 防止
+//      SDL 的 applyFrameCursor 把指针重新显示出来。
+//   2. 搜狗输入法状态栏/候选窗：EnumWindows 枚举可见顶层窗口，按进程路径（含 sogou）、
+//      窗口类名（含 sogou）、标题（含"搜狗"/"sogou"）识别后 ShowWindowAsync(SW_HIDE)。
+//   3. 搜狗输入法所在的系统托盘通知区（ToolbarWindow32 / SysPager）与桌面图标
+//      （SHELLDLL_DefView 下的 SysListView32 "FolderView"）：一并隐藏，避免只隐藏了
+//      普通桌面图标却漏掉托盘里的搜狗输入法图标。
+//   4. 唤醒 / 退出全屏 / 程序退出：按记录的句柄逐一 ShowWindowAsync(SW_SHOWNOACTIVATE)
+//      恢复，并用 ShowCursor(TRUE) 把显示计数补回 >= 0（ShowCursor 是系统级计数，
+//      进程退出不会自动归零，故退出路径也必须兜底恢复）。
+import ffi
+import strings
+import SDL3
+import times
+
+clib user32 {
+    i32 ShowCursor(i32 bShow)
+    Ptr SetCursor(Ptr hCursor)
+    Ptr GetCursor()
+    i32 EnumWindows(Ptr lpEnumFunc, Ptr lParam)
+    i32 IsWindow(Ptr hWnd)
+    i32 IsWindowVisible(Ptr hWnd)
+    u32 GetWindowThreadProcessId(Ptr hWnd, Ptr lpdwProcessId)
+    i32 GetClassNameW(Ptr hWnd, Ptr[u16] lpClassName, i32 nMaxCount)
+    i32 ShowWindowAsync(Ptr hWnd, i32 nCmdShow)
+    Ptr FindWindowW(Ptr[u16] lpClassName, Ptr[u16] lpWindowName)
+    Ptr FindWindowExW(Ptr hWndParent, Ptr hWndChildAfter, Ptr[u16] lpszClass, Ptr[u16] lpszWindow)
+}
+
+clib kernel32 {
+    i32 GetCurrentProcessId()
+    Ptr OpenProcess(u32 dwDesiredAccess, i32 bInheritHandle, i32 dwProcessId)
+    i32 CloseHandle(Ptr h)
+    i32 QueryFullProcessImageNameW(Ptr hProcess, u32 dwFlags, Ptr[u16] lpExeName, Ptr lpdwSize)
+}
+
+cfunc _SysHideEnumCbT(Ptr[u8] hwnd, Ptr[u8] lp): i32
+cfunc _DesktopEnumCbT(Ptr[u8] hwnd, Ptr[u8] lp): i32
+
+const SW_HIDE = 0
+const SW_SHOWNOACTIVATE = 4
+const PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+const HIDE_KEEP_INTERVAL_MS = 500
+
+bool gSysHidden = false
+bool gCursorHidden = false          // ShowCursor 计数幂等守卫：整个隐藏周期只降一次
+int gSysKeepTick = 0
+Array[Ptr[u8]] gHiddenHwnds = []
+
+Ptr[u16] gClsBuf = null                  // 256 wchar
+Ptr[u16] gExeBuf = null                  // 512 wchar
+Ptr[u8] gPidBuf = null                   // 4 bytes
+Ptr[u8] gSizeBuf = null                  // 4 bytes
+Ptr[u8] gCbTop = null
+Ptr[u8] gCbDesk = null
+int gSelfPid = 0
+Ptr[u8] gDesktopDefView = null
+
+// 缓存类名常量（避免每次枚举都 utf8_to_utf16 分配）
+Ptr[u16] gCTray = null
+Ptr[u16] gCNotify = null
+Ptr[u16] gCSysPager = null
+Ptr[u16] gCToolbar = null
+Ptr[u16] gCProgman = null
+Ptr[u16] gCWorkerW = null
+Ptr[u16] gCDefView = null
+Ptr[u16] gCListView = null
+Ptr[u16] gCFolderView = null
+
+func ensure_init() {
+    if gCbTop != null { return }
+    gClsBuf = ffi.malloc(1024)
+    gExeBuf = ffi.malloc(2048)
+    gPidBuf = ffi.malloc(4)
+    gSizeBuf = ffi.malloc(4)
+    gCTray = ffi.utf8_to_utf16("Shell_TrayWnd")
+    gCNotify = ffi.utf8_to_utf16("TrayNotifyWnd")
+    gCSysPager = ffi.utf8_to_utf16("SysPager")
+    gCToolbar = ffi.utf8_to_utf16("ToolbarWindow32")
+    gCProgman = ffi.utf8_to_utf16("Progman")
+    gCWorkerW = ffi.utf8_to_utf16("WorkerW")
+    gCDefView = ffi.utf8_to_utf16("SHELLDLL_DefView")
+    gCListView = ffi.utf8_to_utf16("SysListView32")
+    gCFolderView = ffi.utf8_to_utf16("FolderView")
+    gCbTop = ffi.callback(_sys_hide_enum_cb, _SysHideEnumCbT)
+    gCbDesk = ffi.callback(_desktop_enum_cb, _DesktopEnumCbT)
+    kernel32 k = ffi.load("kernel32.dll")
+    gSelfPid = k.GetCurrentProcessId()
+}
+
+func remember_hwnd(Ptr[u8] hwnd) {
+    if hwnd == null { return }
+    int n = gHiddenHwnds.len()
+    int i = 0
+    while i < n {
+        if gHiddenHwnds[i] == hwnd { return }
+        i = i + 1
+    }
+    if n < 96 { gHiddenHwnds.add(hwnd) }
+}
+
+// 判定一个顶层可见窗口是否属于搜狗输入法（状态栏 / 候选窗 / 皮肤窗等）
+func is_sogou_window(Ptr[u8] hwnd): bool {
+    if hwnd == null { return false }
+    user32 u = ffi.load("user32.dll")
+    if u.IsWindowVisible(hwnd) == 0 { return false }
+    ffi.write_int(gPidBuf, 0, 0)
+    u.GetWindowThreadProcessId(hwnd, gPidBuf)
+    int pid = ffi.read_int(gPidBuf, 0)
+    if pid == gSelfPid { return false }                 // 绝不隐藏本程序自己的窗口
+
+    ffi.write_int16(gClsBuf, 0, 0)
+    int cl = u.GetClassNameW(hwnd, gClsBuf, 256)
+    string cls = ""
+    if cl > 0 { cls = ffi.utf16_to_utf8(gClsBuf).to_lower() }
+
+    string exe = ""
+    if pid > 0 {
+        kernel32 k = ffi.load("kernel32.dll")
+        Ptr h = k.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
+        if h != null {
+            try {
+                ffi.write_int(gSizeBuf, 0, 512)
+                if k.QueryFullProcessImageNameW(h, 0, gExeBuf, gSizeBuf) != 0 {
+                    exe = ffi.utf16_to_utf8(gExeBuf).to_lower()
+                }
+            } finally {
+                k.CloseHandle(h)
+            }
+        }
+    }
+    if strings.has(exe, "sogou") or strings.has(cls, "sogou") { return true }
+
+    // ★ 2026-12-30：删除标题兜底 —— GetWindowTextW 对别的进程窗口可能阻塞在对方消息循环上，
+    //   桌面/托盘只要有一个不响应窗口，宿主 UI 线程就会卡一下（恰好发生在用户安静看 MV 时）。
+    //   只按进程路径（QueryFullProcessImageNameW，不依赖对方消息循环）+ 类名判定，安全。
+    return false
+}
+
+func _sys_hide_enum_cb(Ptr[u8] hwnd, Ptr[u8] lp): int {
+    if gHiddenHwnds.len() >= 96 { return 0 }
+    if is_sogou_window(hwnd) {
+        user32 u = ffi.load("user32.dll")
+        u.ShowWindowAsync(hwnd, SW_HIDE)
+        remember_hwnd(hwnd)
+    }
+    return 1
+}
+
+// Win11 桌面图标可能挂在 WorkerW 而非 Progman 下：枚举 WorkerW 的子 SHELLDLL_DefView
+func _desktop_enum_cb(Ptr[u8] hwnd, Ptr[u8] lp): int {
+    if gDesktopDefView != null { return 0 }
+    user32 u = ffi.load("user32.dll")
+    ffi.write_int16(gClsBuf, 0, 0)
+    if u.GetClassNameW(hwnd, gClsBuf, 256) <= 0 { return 1 }
+    string cls = ffi.utf16_to_utf8(gClsBuf)
+    if cls != "WorkerW" { return 1 }
+    Ptr[u8] dv = u.FindWindowExW(hwnd, null, gCDefView, null)
+    if dv != null { gDesktopDefView = dv; return 0 }
+    return 1
+}
+
+// 隐藏系统鼠标指针：SDL3 层 + Win32 显示计数 + 当前线程光标
+//   ★ gCursorHidden 保证 ShowCursor(FALSE) 在整个隐藏周期只降一次计数：
+//     keep_cursor_hidden / keep_system_hidden 每 33ms / 500ms 调用时，
+//     只补 SetCursor(null) 抵消 SDL 的 applyFrameCursor，不再累积负计数。
+func hide_cursor_now() {
+    user32 u = ffi.load("user32.dll")
+    if not gCursorHidden {
+        SDL3.hideCursor()
+        int i = 0
+        while i < 64 {
+            if u.ShowCursor(0) < 0 { break }
+            i = i + 1
+        }
+        gCursorHidden = true
+    }
+    u.SetCursor(null)
+}
+
+// 恢复系统鼠标指针（★ 2026-12-29 修复"隐藏后复原鼠标不显示"）：
+//   1. SDL3.showCursor() 把 SDL 内部 cursor_visible 置回 true；
+//      否则 SDL 的 applyFrameCursor() 调用 SDL_SetCursor 会被短路，永远不恢复 Win32 光标。
+//   2. ShowCursor(TRUE) 把线程显示计数补回 >= 0。
+//   3. SDL3.setSystemCursor(0)（SystemCursor.DEFAULT）显式重设箭头：
+//      隐藏期 SetCursor(null) 已清空当前线程光标，必须重新 SetCursor(有效句柄)。
+func show_cursor_now() {
+    user32 u = ffi.load("user32.dll")
+    SDL3.showCursor()
+    int i = 0
+    while i < 64 {
+        if u.ShowCursor(1) >= 0 { break }
+        i = i + 1
+    }
+    SDL3.setSystemCursor(0)
+    gCursorHidden = false
+}
+
+func hide_hwnd(Ptr[u8] hwnd) {
+    if hwnd == null { return }
+    user32 u = ffi.load("user32.dll")
+    if u.IsWindowVisible(hwnd) == 0 { return }
+    u.ShowWindowAsync(hwnd, SW_HIDE)
+    remember_hwnd(hwnd)
+}
+
+// 收集并隐藏：搜狗输入法顶层窗 + 托盘通知区（含搜狗输入法托盘图标）+ 桌面图标
+//   append=true 用于低频兜底重扫（保留已记录句柄，恢复时不会漏掉）
+func collect_system_icons(bool append) {
+    ensure_init()
+    user32 u = ffi.load("user32.dll")
+    if not append { gHiddenHwnds = [] }
+    u.EnumWindows(gCbTop, null)
+
+    // 任务栏通知区（ToolbarWindow32 承载搜狗输入法等托盘图标；找不到则退到 SysPager）
+    Ptr[u8] tray = u.FindWindowW(gCTray, null)
+    if tray != null {
+        Ptr[u8] notify = u.FindWindowExW(tray, null, gCNotify, null)
+        if notify != null {
+            Ptr[u8] pager = u.FindWindowExW(notify, null, gCSysPager, null)
+            if pager != null {
+                Ptr[u8] tb = u.FindWindowExW(pager, null, gCToolbar, null)
+                if tb != null { hide_hwnd(tb) }
+                else { hide_hwnd(pager) }
+            }
+        }
+    }
+
+    // 桌面图标列表：Progman → SHELLDLL_DefView → SysListView32("FolderView")
+    Ptr[u8] progman = u.FindWindowW(gCProgman, null)
+    Ptr[u8] defView = null
+    if progman != null { defView = u.FindWindowExW(progman, null, gCDefView, null) }
+    if defView == null {
+        gDesktopDefView = null
+        u.EnumWindows(gCbDesk, null)
+        defView = gDesktopDefView
+    }
+    if defView != null {
+        Ptr[u8] list = u.FindWindowExW(defView, null, gCListView, gCFolderView)
+        if list == null { list = u.FindWindowExW(defView, null, gCListView, null) }
+        hide_hwnd(list)
+    }
+}
+
+func restore_system_icons() {
+    user32 u = ffi.load("user32.dll")
+    int n = gHiddenHwnds.len()
+    int i = 0
+    while i < n {
+        Ptr[u8] h = gHiddenHwnds[i]
+        if u.IsWindow(h) != 0 { u.ShowWindowAsync(h, SW_SHOWNOACTIVATE) }
+        i = i + 1
+    }
+    gHiddenHwnds = []
+}
+
+// ★ 幂等切换：只在隐藏/恢复状态真的变化时执行系统级操作
+export func set_system_hidden(bool hide) {
+    if hide == gSysHidden {
+        if not hide and gCursorHidden { show_cursor_now() }
+        return
+    }
+    gSysHidden = hide
+    gSysKeepTick = _int(times.ms())
+    if hide {
+        hide_cursor_now()
+        collect_system_icons(false)
+    } else {
+        restore_system_icons()
+        show_cursor_now()
+    }
+}
+
+// ★ 隐藏态低频兜底（由 fs_ui_tick 每 33ms 调用，内部按 500ms 节流）：
+//   · 输入法状态栏/托盘图标可能被系统重新显示 ⇒ 再隐藏一次
+//   ★ 2026-12-30：删除每 2s 的 collect_system_icons(true) 重扫 —— EnumWindows 全系统枚举
+//     在 UI 线程上周期性执行，是 MV 期间"卡一下"的来源之一。进入隐藏态只枚举一次，之后不再扫。
+export func keep_system_hidden() {
+    if not gSysHidden { return }
+    int now = _int(times.ms())
+    if now - gSysKeepTick < HIDE_KEEP_INTERVAL_MS { return }
+    gSysKeepTick = now
+    hide_cursor_now()
+    user32 u = ffi.load("user32.dll")
+    int n = gHiddenHwnds.len()
+    int i = 0
+    while i < n {
+        Ptr[u8] h = gHiddenHwnds[i]
+        if u.IsWindow(h) != 0 and u.IsWindowVisible(h) != 0 {
+            u.ShowWindowAsync(h, SW_HIDE)
+        }
+        i = i + 1
+    }
+}
+
+// ★ 隐藏期间被 SDL 的 applyFrameCursor / motion 重新设光标后立即补隐藏（不枚举窗口）
+export func keep_cursor_hidden() {
+    if gSysHidden { hide_cursor_now() }
+}
+
+export func is_system_hidden(): bool { return gSysHidden }
+
+// 自检诊断：当前线程 Win32 光标句柄是否为空（隐藏态应为 false，恢复后应为 true）
+export func cursor_handle_valid(): bool {
+    user32 u = ffi.load("user32.dll")
+    return u.GetCursor() != null
+}
+
+// 退出全屏 / 程序退出的兜底恢复（可重复调用 ✓）
+export func reset_system_hidden() { set_system_hidden(false) }

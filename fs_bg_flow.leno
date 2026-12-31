@@ -1,0 +1,66 @@
+// fs_bg_flow.leno — 全屏歌词覆盖层（FsBgController）状态与坐标/窗口纯函数（★ v30：从 musicdl_gui.leno 拆出）
+//
+// 状态：自检注入的假窗口尺寸、全屏按钮悬停/点击/日志倒计时。
+// 纯函数：resolve_window / point_for 供主文件帧循环与离线单测共用（test/test_flow_state.leno）。
+
+export struct FsBgController {
+    int tick = 0
+    int wDbg = 0
+    int hDbg = 0
+    string hoverDbg = ""
+    int hoverWait = 0
+    string clickDbg = ""
+    int clickWait = 0
+    int clickLogWait = 0
+    // ★ 2026-12-29：全屏切歌/暂停连点压力自检（DFSSTRESS=<起始拍>）
+    int stressTick = 0
+    int stressStep = 0
+    int stressWait = 0
+    bool stressAll = false
+    // ★ 2026-12-29：歌词浮层底部进度条拖动自检（DLRCDRAG=<起始拍>）
+    int lrcDragTick = 0
+    int lrcDragStep = 0
+    int lrcDragWait = 0
+    int lrcDemoTick = 0
+    // ★ 2026-12-29：全屏自动隐藏自检（DFSHIDE=<起始拍>）
+    int hideDbgTick = 0
+    int hideDbgStep = 0
+    int hideDbgWait = 0
+}
+
+export struct WindowSize {
+    int w = 0
+    int h = 0
+}
+
+export struct Point {
+    float x = 0.0
+    float y = 0.0
+}
+
+FsBgController gFs = new FsBgController()
+
+export func state(): FsBgController {
+    return gFs
+}
+
+// 全屏歌词自检：wDbg/hDbg > 0 时覆盖实时窗口尺寸（0 表示用真实尺寸）
+export func resolve_window(int real_w, int real_h, int w_dbg, int h_dbg): WindowSize {
+    int w = real_w
+    int h = real_h
+    if w_dbg > 0 { w = w_dbg }
+    if h_dbg > 0 { h = h_dbg }
+    return new WindowSize(w = w, h = h)
+}
+
+// 全屏歌词控制条/右上角图标坐标：
+//   prev / next：底栏中心 ±88；exit：(w-62, 29)；mv：(w-62, 67)；其他：底栏中心
+export func point_for(string action, int w, int h): Point {
+    float x = _float(w) * 0.5
+    float y = _float(h) - 36.0
+    if action == "prev" { x = x - 88.0 }
+    eif action == "next" { x = x + 88.0 }
+    eif action == "exit" { x = _float(w) - 62.0; y = 29.0 }
+    eif action == "mv" { x = _float(w) - 62.0; y = 67.0 }
+    return new Point(x = x, y = y)
+}

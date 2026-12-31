@@ -10,6 +10,8 @@
 import dirs
 import jsons
 import files
+import "./store_io.leno" as sio   // ★ 2026-12-28：原子写 / 读回退 .bak
+import "./store_paths.leno" as store_paths   // ★ 2026-12-28：配置目录单一实现
 
 // 并行下载线程数的**硬范围**（设置窗口与钳位共用 ⇒ 口径只此一处 ✓）
 export const int WORKERS_MIN = 1
@@ -33,8 +35,8 @@ export const int WIN_W_MIN = 780
 export const int WIN_H_MIN = 460
 export const int WIN_W_MAX = 10000   // 上限只为防脏值（手改配置文件不至于开出个怪窗口 ✓）
 export const int WIN_H_MAX = 10000
-export const int WIN_W_DEF = 1060    // 出厂尺寸（原先硬编码在 musicdl_gui 的 createWindow ✓ 挪到这儿）
-export const int WIN_H_DEF = 680
+export const int WIN_W_DEF = 1000    // 出厂尺寸（原先硬编码在 musicdl_gui 的 createWindow ✓ 挪到这儿）
+export const int WIN_H_DEF = 620
 // 界面字号（★ 2026-12-02，用户反馈：笔记本小屏字太大）：百分比，100 = 标准
 export const int FONT_MIN = 80
 export const int FONT_MAX = 120
@@ -77,17 +79,15 @@ export struct DlSettings {
     // ★ 2026-12-02：歌词模式（"both" 双语 / "orig" 原文 / "trans" 译文）
     //   网易云、酷我支持；酷狗/QQ/音乐库没有译文 ⇒ 按原文存
     string lyricmode = "both"
-    // ★ 2026-12-25（封面下载，参考 Aria）：
-    //   cover = 下载音频时同时存**同名封面 .jpg**（所有音源；默认开）
-    //   embed = 把封面与歌词**内嵌进音频文件**（MP3 ID3v2 / FLAC PICTURE+LYRIC；默认关，会改写音频本体）
-    bool cover = true
-    bool embed = false
-    // ★ 2026-12-26：系统托盘（见 tray.leno）
-    //   trayEnabled = 创建托盘图标 + 菜单（关 ⇒ 完全不建托盘）
-    //   closeToTray = 点 ✕ / 标题栏关闭时收进托盘而不是退出（关 ⇒ 老行为：点 ✕ = 退出）
-    //   ⚠ 两个都默认开；托盘创建失败时 closeToTray 自动失效（没入口恢复 ⇒ 不拦关闭 ✓ 见 musicdl_gui）
-    bool trayEnabled = true
-    bool closeToTray = true
+    // ★ v25：界面主题（"dark" 深空极光 / "light" 晨雾极光 / "system" 跟随系统；脏值回落 dark）
+    string theme = "dark"
+}
+
+// 界面主题只认这三个值（脏值回落 dark ✓）
+export func clamp_theme(string v): string {
+    if v == "light" { return "light" }
+    if v == "system" { return "system" }
+    return "dark"
 }
 
 // 界面字号钳位（脏值回落 100 ✓）
@@ -168,15 +168,8 @@ export func sources_has(Array[string] ids, string id): bool {
 
 // 配置目录（平台判断只有这一份 ✓ —— 与 cleaner_whitelist 的 store_path 同路数）
 func app_dir(): string {
-    if _os() == "windows" {
-        return dirs.join(_env_or("APPDATA", _tmpdir()), "LenoMusicDl")
-    }
-    string base = _env_or("XDG_CONFIG_HOME", "")
-    if base == "" {
-        string home = _env_or("HOME", "")
-        if home == "" { base = _tmpdir() } else { base = dirs.join(home, ".config") }
-    }
-    return dirs.join(base, "LenoMusicDl")
+    // ★ 2026-12-28：实现收敛到 store_paths.data_dir（4 份拷贝 → 1 份）
+    return store_paths.data_dir()
 }
 
 export func store_path(): string {
@@ -187,13 +180,9 @@ export func store_path(): string {
 export func load(): DlSettings {
     DlSettings s = new DlSettings()
     string p = store_path()
-    if not dirs.stat(p).exists { return s }
-    var d = null
-    try {
-        d = jsons.read_file(p)
-    } catch e {
-        return s
-    }
+    // ★ 2026-12-28：主文件缺失/损坏时 read_json 会回退 .bak（原子写留下的上一份）
+    if not files.exists(p) and not files.exists(p + ".bak") { return s }
+    var d = sio.read_json(p)
     if d is Dict[string, any] => m {
         if m.has("workers") {
             s.workers = clamp_workers(jsons.get_int(m, "workers", s.workers))
@@ -236,12 +225,7 @@ export func load(): DlSettings {
         if m.has("nameorder") { s.nameorder = clamp_nameorder(jsons.get_str(m, "nameorder", s.nameorder)) }
         if m.has("fontscale") { s.fontscale = clamp_fontscale(jsons.get_int(m, "fontscale", s.fontscale)) }
         if m.has("lyricmode") { s.lyricmode = clamp_lyricmode(jsons.get_str(m, "lyricmode", s.lyricmode)) }
-        // ★ 2026-12-25：封面下载 / 内嵌（缺键 ⇒ 保持默认：封面开、内嵌关 ✓ 老配置照常能读）
-        if m.has("cover") { s.cover = jsons.get_bool(m, "cover", s.cover) }
-        if m.has("embed") { s.embed = jsons.get_bool(m, "embed", s.embed) }
-        // ★ 2026-12-26：托盘两项（缺键 ⇒ 保持默认：都开 ✓ 老配置照常能读）
-        if m.has("trayEnabled") { s.trayEnabled = jsons.get_bool(m, "trayEnabled", s.trayEnabled) }
-        if m.has("closeToTray") { s.closeToTray = jsons.get_bool(m, "closeToTray", s.closeToTray) }
+        if m.has("theme") { s.theme = clamp_theme(jsons.get_str(m, "theme", s.theme)) }
     }
     return s
 }
@@ -261,11 +245,9 @@ export func save(DlSettings s): bool {
     //     探针实测 `Dict[string, any] d = {}` + `d["sources"] = <数组>` **内存与落盘都正常** ✓
     //     （当时"丢"的真因是本文件写过的 `if s.sourcesSet` 守卫为假，测试又没给标志赋值 ✓）
     //   ⚠ `sourcesSet` 一起落盘 ⇒ 读写对称："存过没"不会因为文件里多/少一个键而变味 ✓
-    try {
-        jsons.write_file(store_path(), {version: 1, workers: w, lyric: s.lyric, limit: l,
+    // ★ 2026-12-28：原子写（.tmp → 备份 .bak → 改名；失败不改动原文件）
+    return sio.write_json_atomic(store_path(), {version: 1, workers: w, lyric: s.lyric, limit: l,
                                         sources: s.sources, sourcesSet: s.sourcesSet,
-                                        // ★ 2026-10-11：音量 / 循环 / 输出目录 / 格式过滤 / 窗口尺寸
-                                        //   （★ 2026-12-18：bangSrc / bangId / bangOnly 随榜单页退役去掉 ✓）
                                         volume: clamp_volume(s.volume), loop: clamp_loop(s.loop),
                                         outdir: s.outdir, fmt: s.fmt,
                                         winW: clamp_win_w(s.winW), winH: clamp_win_h(s.winH),
@@ -273,10 +255,5 @@ export func save(DlSettings s): bool {
                                         nameorder: clamp_nameorder(s.nameorder),
                                         fontscale: clamp_fontscale(s.fontscale),
                                         lyricmode: clamp_lyricmode(s.lyricmode),
-                                        cover: s.cover, embed: s.embed,
-                                        trayEnabled: s.trayEnabled, closeToTray: s.closeToTray})
-    } catch e {
-        return false
-    }
-    return true
+                                        theme: clamp_theme(s.theme)})
 }

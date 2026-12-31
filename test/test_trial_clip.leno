@@ -5,6 +5,7 @@
 // 判据：声明时长 vs 实际字节数的比值明显偏低（mp3 < 5.5KB/s、无损 < 20KB/s）
 // 跑：build\leno.exe test\test_trial_clip.leno
 import "../dl_engine.leno" as eng
+import "../songrow.leno" as srow
 
 var fails = 0
 func check(string name, bool ok) {
@@ -12,10 +13,10 @@ func check(string name, bool ok) {
     else { fails = fails + 1; print($"[失败] {name}") }
 }
 
-// [id, name, artist, album, duration, ext, sizetext, bytes, src, url]
-func row(string dur, string ext, string bytes): Array[string] {
-    //   第 6 段（大小文本）非空 = `rowhas_size` 的前提之一（另一条是 bytes > 0 ✓）
-    return ["1", "歌", "手", "专辑", dur, ext, "有大小", bytes, "kuwo", ""]
+// ★ v29：统一 SongRow 结构体
+func row(string dur, string ext, string bytes): srow.SongRow {
+    return new srow.SongRow(id = "1", name = "歌", artist = "手", album = "专辑",
+        duration = dur, ext = ext, sizetext = "有大小", bytes = _int(bytes), src = "kuwo")
 }
 
 main() {
@@ -28,11 +29,11 @@ main() {
     check("正常 flac（240s / 30MB）不是试听", not eng.trial_clip(row("240", "flac", "30000000")))
     check("flac 试听片段（240s / 1.9MB）判为试听", eng.trial_clip(row("240", "flac", "1900000")))
 
-    Array[Array[string]] rows = []
+    Array[srow.SongRow] rows = []
     rows.add(row("240", "mp3", "4000000"))     // 正常
     rows.add(row("240", "mp3", "480000"))      // 试听
     rows.add(row("180", "flac", "20000000"))   // 正常
-    Array[Array[string]] kept = eng.keep_downloadable(rows)
+    Array[srow.SongRow] kept = eng.keep_downloadable(rows)
     check("keep_downloadable 只留下正常的 2 首", kept.len() == 2)
 
     print("")

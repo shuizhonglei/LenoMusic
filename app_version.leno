@@ -1,0 +1,4 @@
+// app_version.leno — 应用版本号的唯一来源（★ 2026-12-28）
+//   「关于」弹窗（dl_about_win.leno）与 CLI（musicdl.leno）都引用这里；
+//   leno.toml 的 [package] version 需同步（发版检查项）。
+export const APP_VERSION = "0.2.10"

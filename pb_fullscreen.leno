@@ -1,0 +1,608 @@
+// pb_fullscreen.leno — PlayerBar 全屏状态、事件与全屏 MV 交互（★ 2026-12-28：#23 大文件拆分）
+//
+// 分工：player_bar.leno 只放 PlayerBar 字段、私有回调 setter 与常量；本文件用 extend pbdef.PlayerBar 承载对应方法。
+// 调用方必须 import 所有用到的扩展模块（见 Leno进阶篇 §extend / §跨模块的四个要点）。
+
+import "./player_bar.leno" as pbdef
+import "./timeouts.leno" as tmo
+import "./common_util.leno" as util
+import dirs
+import files
+import maths
+import threads
+import times
+import SDL3
+import "WebNet" as net
+import "Sys" as Sys
+import "sdl_progress" as prgb
+import "./player.leno" as pl
+import "./fs_bg.leno" as fbg
+import "./ui_theme.leno" as ui
+use pl.Player
+use SDL3.(Event, Renderer, Label, Button, Slider, ProgressBar, Canvas, ListBox, AnchorBox, HBox, VBox, Scancode, Font, SDL_Rect, SystemCursor)
+import "./pb_core.leno" as pb_core
+import "./pb_playlist.leno" as pb_playlist
+import "./pb_fs_render.leno" as pb_fs_render
+import "./fs_sys_hide.leno" as fsys
+
+extend pbdef.PlayerBar {
+
+    func fs_mv_active(): bool { return fsMvActive }
+
+    // 切歌 / 点播放控件 / 退出全屏前：若 MV 在播先请宿主关掉 ✓
+    pri func fs_stop_mv_if_any() {
+        if fsMvActive and mvCloseAction != null { mvCloseAction() }
+    }
+
+    func fs_active(): bool { return fsMode }
+
+    // 自检钩子用（`DFULL=<拍>` 见 musicdl_gui 的 gFsTick 注释）：把浮层打开再进全屏 ✓
+    func selfcheck_fullscreen() {
+        if not lrcOpen { self.toggle_lrc() }
+        if not fsMode { enter_fullscreen() }
+    }
+
+    // 全屏内的短提示（底条上方居中显示几秒；状态栏在全屏里看不到 ⇒ 自己报 ✓）
+    pri func fs_flash(string m, int ms) {
+        fsMsg = m
+        fsMsgUntil = _int(times.ms()) + ms
+        // ★ v28：提示画在主窗口的 draw_fs_msg；从小窗事件触发时也要让主窗口重画 ✓
+        SDL3.requestRedraw()
+    }
+
+    // 点 (mx,my) 在不在圆心 (cx,cy)、半径 r 的圆里（全屏底部圆按钮命中 ✓）
+    func fs_near(float mx, float my, float cx, float cy, float r): bool {
+        if cx < 0.0 { return false }
+        float dx = mx - cx
+        float dy = my - cy
+        return dx * dx + dy * dy <= r * r
+    }
+
+    // 全屏按钮悬停/命中判定：返回上面那份 id
+    //   0 无 / 1 退出 / 2 MV / 3 上一首 / 4 播放 / 5 下一首 / 6 下载MV / 7 关闭MV / 8 MV上一曲 / 9 MV暂停 / 10 MV下一曲 / 11 MV进度条 / 12 换播放源
+    func fs_pick(float mx, float my): int {
+        if not fsMode { return 0 }
+        if fsExitX >= 0.0 and self.hit_rect(mx, my, fsExitX, fsExitY, 92.0, 30.0) { return 1 }
+        if fsMvActive and fsMvDlX >= 0.0 and self.hit_rect(mx, my, fsMvDlX, fsMvDlY, 92.0, 30.0) { return 6 }
+        if fsMvActive and fsMvCloseX >= 0.0 and self.hit_rect(mx, my, fsMvCloseX, fsMvCloseY, 92.0, 30.0) { return 7 }
+        if not fsMvActive and fsMvX >= 0.0 and self.hit_rect(mx, my, fsMvX, fsMvY, 92.0, 30.0) { return 2 }
+        if fsMvActive {
+            float pm = 6.0 * fsScale
+            if fs_near(mx, my, fsMvPlayX, fsMvPlayY, fsMvPlayR + pm) { return 9 }
+            if fs_near(mx, my, fsMvPrevX, fsMvPrevY, fsMvPrevR + pm) { return 8 }
+            if fs_near(mx, my, fsMvNextX, fsMvNextY, fsMvNextR + pm) { return 10 }
+            if fsMvSrcX >= 0.0 and self.hit_rect(mx, my, fsMvSrcX - 4.0 * fsScale, fsMvSrcY - 4.0 * fsScale, fsMvSrcW + 8.0 * fsScale, fsMvSrcH + 8.0 * fsScale) { return 12 }
+            if fsMvBarX >= 0.0 and self.hit_rect(mx, my, fsMvBarX - 10.0 * fsScale, fsMvBarY, fsMvBarW + 20.0 * fsScale, fsMvBarH) { return 11 }
+        }
+        if not fsMvActive and fsCtrlTop > 0.0 and my >= fsCtrlTop {
+            float pad = 8.0 * fsScale
+            if fs_near(mx, my, fsPlayX, fsPlayY, fsPlayR + pad) { return 4 }
+            if fs_near(mx, my, fsPrevX, fsPrevY, fsPrevR + pad) { return 3 }
+            if fs_near(mx, my, fsNextX, fsNextY, fsNextR + pad) { return 5 }
+        }
+        return 0
+    }
+
+    // 换档后把折行缓存与滚动清零（字号/列宽都变了 ⇒ 旧缓存不能用 ✗）
+    pri func fs_reset_cache() {
+        lrcWinTrack = "\x01"
+        lrcWinCur = -999
+        lrcWinCount = -1
+        lrcRowText = []
+        lrcRowLine = []
+        lrcWheel = 0.0
+        lrcSmooth = 0.0
+        lrcFade = 0.0
+    }
+
+    // ★ 自适应缩放：系数 = min(窗宽/1920, 窗高/1080)，钳在 0.55..1.8（1080p 屏 = 1.0 ✓）
+    //   · 系数变 > 0.02 ⇒ 换三档字体（旧的先 releaseFont ✓ 引用计数管理在框架里）、重算行高、清折行缓存
+    //   · 列宽每帧按窗口算（很便宜 ✓）
+    //   ⚠ 每帧都会调（draw_fs 最前）—— 系数没变就是几次比较，不做任何重建 ✓
+    pri func fs_apply_scale(float w, float h) {
+        float sw = w / 1920.0
+        float sh = h / 1080.0
+        float s = if sw < sh then sw else sh
+        if s < 0.55 { s = 0.55 }
+        if s > 1.8 { s = 1.8 }
+        float d = s - fsScale
+        if d < 0.0 { d = -d }
+        bool need = d > 0.02 or not fsFontBig.ok
+        if need {
+            if fsFontBig.ok { SDL3.releaseFont(fsFontBig) }
+            if fsFontMid.ok { SDL3.releaseFont(fsFontMid) }
+            if fsFontSmall.ok { SDL3.releaseFont(fsFontSmall) }
+            if fsFontFar.ok { SDL3.releaseFont(fsFontFar) }
+            fsScale = s
+            fsBigSz = pbdef.FS_BIG_SIZE * pbdef.FS_LYRIC_MUL * s
+            if fsBigSz < 28.0 { fsBigSz = 28.0 }
+            fsMidSz = pbdef.FS_MID_SIZE * pbdef.FS_LYRIC_MUL * s
+            if fsMidSz < 18.0 { fsMidSz = 18.0 }
+            fsSmallSz = pbdef.FS_SMALL_SIZE * s
+            if fsSmallSz < 11.5 { fsSmallSz = 11.5 }
+            fsFarSz = pbdef.FS_SMALL_SIZE * pbdef.FS_LYRIC_MUL * s
+            if fsFarSz < 16.0 { fsFarSz = 16.0 }
+            fsRowH = pbdef.FS_ROW * (fsBigSz / pbdef.FS_BIG_SIZE)     // 行高跟着当前句字号走 ✓（已含 1.5 倍歌词放大）
+            fsFontBig = SDL3.acquireFontAuto(fsBigSz)
+            fsFontMid = SDL3.acquireFontAuto(fsMidSz)
+            fsFontSmall = SDL3.acquireFontAuto(fsSmallSz)
+            fsFontFar = SDL3.acquireFontAuto(fsFarSz)
+            var[float, float](_s1, sh1) = fsFontBig.measureString("汉Ag")
+            var[float, float](_s2, sh2) = fsFontMid.measureString("汉Ag")
+            var[float, float](_s3, sh3) = fsFontSmall.measureString("汉Ag")
+            var[float, float](_s4, sh4) = fsFontFar.measureString("汉Ag")
+            fsHBig = sh1
+            fsHMid = sh2
+            fsHSmall = sh3
+            fsHFar = sh4
+            fs_reset_cache()                              // 字号变了 ⇒ 折行必须重算 ✓
+        }
+        float cw2 = 1120.0 * fsScale
+        float maxw = w - 120.0 * fsScale
+        if cw2 > maxw { cw2 = maxw }
+        if cw2 < 200.0 { cw2 = 200.0 }
+        fsColW = cw2
+        fsBarH = 118.0 * fsScale
+        if fsBarH < 96.0 { fsBarH = 96.0 }
+        fsCtrlTop = h - fsBarH
+    }
+
+    // 拖动进度条时：把鼠标 x 换算成 0..1 的预览比例（钳在条内 ✓）
+    pri func fs_update_seek_from(float mx) {
+        if fsSeekW <= 1.0 { return }
+        float rr = (mx - fsSeekX) / fsSeekW
+        if rr < 0.0 { rr = 0.0 }
+        if rr > 1.0 { rr = 1.0 }
+        fsSeekRatio = rr
+    }
+
+    // ★ v12：拖 MV 进度条时把鼠标 x 换算成 0..1
+    pri func fs_update_mv_seek_from(float mx) {
+        if fsMvBarW <= 1.0 { return }
+        float rr = (mx - fsMvBarX) / fsMvBarW
+        if rr < 0.0 { rr = 0.0 }
+        if rr > 1.0 { rr = 1.0 }
+        fsMvSeekRatio = rr
+    }
+
+    func enter_fullscreen() {
+        if fsMode { return }
+        fsMode = true
+        fsPrevPinned = lrcPinned
+        lrcPinned = true              // 全屏里没有"点外面收起"这回事 ✓
+        fsSeeking = false
+        fsMvSeeking = false
+        fsMsg = ""
+        fsHoverId = 0
+        fsPressId = 0
+        fsMouseX = -10000.0
+        fsMouseY = -10000.0
+        fsBgTried = ""                // ★ 2026-12-26：每次进全屏都重新确认背景图（缓存命中秒开 ✓）
+        // ★ 2026-12-29：进入全屏重置自动隐藏计时（5 秒无操作后隐藏药丸/控制条/指针/搜狗输入法图标）
+        fsUiHidden = false
+        fsys.reset_system_hidden()
+        fsLastActMs = _int(times.ms())
+        fsPrevPlaying = false
+        fsPrevTrack = ""
+        fsPrevIndex = -1
+        fsPrevPos = 0.0
+        fsPrevMvActive = fsMvActive
+        fs_reset_cache()
+        if fsChanged != null { fsChanged(true) }
+        SDL3.markFrameRedraw()
+    }
+
+    func exit_fullscreen() {
+        if not fsMode { return }
+        // ★ v31：移除 MV 小窗模式 —— 退出全屏即结束 MV（恢复歌曲由宿主 closeMvByUser 处理）
+        bool hadMv = fsMvActive
+        fsMode = false
+        lrcPinned = fsPrevPinned
+        fsSeeking = false
+        fsMvSeeking = false
+        fsMsg = ""
+        fsHoverId = 0
+        fsPressId = 0
+        fsMouseX = -10000.0
+        fsMouseY = -10000.0
+        fsUiHidden = false
+        fsys.reset_system_hidden()          // 退出全屏必恢复系统指针与搜狗输入法/托盘/桌面图标
+        fsLastActMs = 0
+        fs_reset_cache()
+        if fsChanged != null { fsChanged(false) }
+        if hadMv { fs_stop_mv_if_any() }
+        SDL3.markFrameRedraw()
+    }
+
+    // 全屏里的事件（宿主在 handleEvent **最前面**转进来 ✓）：
+    //   返回 true = 全屏吃掉了这一条（底下控件/标题栏都别响应）
+    //   ⚠ 窗口关闭/退出类事件**不吞**（返回 false ⇒ 走宿主原来的退出流程 ✓）
+    func on_fs_event(Event ev): bool {
+        if not fsMode { return false }
+        if ev.isQuit() or ev.isWindowClose() or ev.isWindowResized() { return false }
+        // ★ 2026-12-29：全屏自动隐藏 —— 任意鼠标移动/点击/滚轮/按键都唤醒并重置 5 秒计时。
+        //   ★ 2026-12-30：隐藏期的首次**鼠标按下**唤醒后继续命中（命中矩形仍是上一帧存的，可直接用），
+        //     避免"第一次点击被吞、得再点一次"的延迟体感；滚轮和非 ESC 按键仍只用于唤醒（防误触）。
+        bool anyAct = ev.isMouseMotion() or ev.isMouseButtonDown() or ev.isMouseButtonUp() or ev.isMouseWheel() or ev.isKeyDown()
+        if anyAct {
+            fsLastActMs = _int(times.ms())
+            if fsUiHidden {
+                self.fs_wake_ui()           // 恢复应用 UI 与系统指针/搜狗输入法图标
+                if ev.isMouseWheel() { return true }
+                if ev.isKeyDown() and ev.scancode() != Scancode.ESCAPE { return true }
+            }
+        }
+        if ev.isKeyDown() {
+            if ev.scancode() == Scancode.ESCAPE {
+                exit_fullscreen()
+                return true
+            }
+            // ★ 2026-12-26：全屏里空格 = 播放/暂停（放 MV 时控 MV，否则控歌曲 ✓）
+            if ev.scancode() == Scancode.SPACE and not ev.keyRepeat() {
+                if fsMvActive {
+                    if mvPauseAction != null { mvPauseAction() }
+                    SDL3.markFrameRedraw()
+                    return true
+                }
+                self.toggle_play_pause()
+                return true
+            }
+            return true                    // 全屏里其它按键一律不往下传（防误触后台控件 ✓）
+        }
+        // ---- ★ 2026-12-25 第二批：底部进度条拖动（按下 → 移动预览 → 松开才 seek ✓）----
+        if ev.isMouseButtonUp() {
+            if fsPressId != 0 {
+                fsPressId = 0
+                SDL3.markFrameRedraw()
+            }
+            if fsMvSeeking {
+                fsMvSeeking = false
+                if mvSeekAction != null { mvSeekAction(fsMvSeekRatio) }
+                SDL3.markFrameRedraw()
+                return true
+            }
+            if fsSeeking {
+                fsSeeking = false
+                if p is Player => q {
+                    if q.can_seek() {
+                        if q.seek_ratio(fsSeekRatio) {
+                            fs_flash("已跳到 " + self.fmt_time(q.position()) + " / " + self.fmt_time(q.duration()), 2200)
+                        } else {
+                            fs_flash("这次没跳成（这首没读出时长？）", 2200)
+                        }
+                    } eif q.is_streaming() {
+                        fs_flash("这首还在边下边播：拖到没下到的地方会自动等缓冲", 2600)
+                    } else {
+                        fs_flash("先播一首再拖进度", 2000)
+                    }
+                }
+                SDL3.markFrameRedraw()
+            }
+            return true
+        }
+        if ev.isMouseMotion() {
+            var[float, float](mmx, mmy2) = ev.mousePos()
+            fsMouseX = mmx
+            fsMouseY = mmy2
+            // ★ 2026-12-29 整改 A2：拖动期间每个 mouse motion 都 markFrameRedraw 会把
+            //   软件渲染单帧成本放大到 100+ 次/秒。只更新预览 ratio，重绘合并到 10Hz，
+            //   松手路径仍立即重绘 + 真正 seek，跟手延迟 ≤ 100ms ✓
+            if fsMvSeeking or fsSeeking {
+                if fsMvSeeking { fs_update_mv_seek_from(mmx) } else { fs_update_seek_from(mmx) }
+                int nowMs = _int(times.ms())
+                if nowMs - fsSeekLastRedrawMs >= 100 {
+                    fsSeekLastRedrawMs = nowMs
+                    SDL3.markFrameRedraw()
+                }
+            } else {
+                int nh = fs_pick(mmx, mmy2)
+                if nh != fsHoverId {
+                    fsHoverId = nh
+                    SDL3.markFrameRedraw()
+                }
+            }
+            return true
+        }
+        if ev.isMouseWheel() {
+            float dy = ev.wheelY()
+            lrcWheel = lrcWheel + dy * 0.6
+            float lim = 60.0
+            if lrcUntimed { lim = _float(lrcRowText.len()) + 2.0 }
+            if lrcWheel > lim { lrcWheel = lim }
+            if lrcWheel < -lim { lrcWheel = -lim }
+            SDL3.markFrameRedraw()
+            return true
+        }
+        if ev.isMouseButtonDown() {
+            var[float, float](mx, my) = ev.mousePos()
+            if ev.mouseButton() != 3 {
+                fsMouseX = mx
+                fsMouseY = my
+                fsHoverId = fs_pick(mx, my)
+                // 右上「退出全屏」
+                if self.hit_rect(mx, my, fsExitX, fsExitY, 92.0, 30.0) {
+                    exit_fullscreen()
+                    return true
+                }
+                // 右上「搜索 MV」（画了才有：fsMvY >= 0）
+                if not fsMvActive and self.hit_rect(mx, my, fsMvX, fsMvY, 92.0, 30.0) {
+                    fsPressId = 2
+                    open_mv_search()
+                    SDL3.markFrameRedraw()
+                    return true
+                }
+                // 右上「下载 MV」（MV 在播时）
+                if fsMvActive and self.hit_rect(mx, my, fsMvDlX, fsMvDlY, 92.0, 30.0) {
+                    fsPressId = 6
+                    if fsMvDlState != 1 and fsMvDlState != 2 and mvDownloadAction != null {
+                        mvDownloadAction()
+                    }
+                    SDL3.markFrameRedraw()
+                    return true
+                }
+                // 右上「关闭 MV」
+                if fsMvActive and self.hit_rect(mx, my, fsMvCloseX, fsMvCloseY, 92.0, 30.0) {
+                    fsPressId = 7
+                    if mvCloseAction != null { mvCloseAction() }
+                    SDL3.markFrameRedraw()
+                    return true
+                }
+                // ★ v12：MV 画面内控制条（上一曲 / 暂停继续 / 下一曲 / 进度条）
+                if fsMvActive {
+                    float mcPad = 6.0 * fsScale
+                    if fs_near(mx, my, fsMvPlayX, fsMvPlayY, fsMvPlayR + mcPad) {
+                        fsPressId = 9
+                        if mvPauseAction != null { mvPauseAction() }
+                        SDL3.markFrameRedraw()
+                        return true
+                    }
+                    if fs_near(mx, my, fsMvPrevX, fsMvPrevY, fsMvPrevR + mcPad) {
+                        fsPressId = 8
+                        if mvTrackAction != null { mvTrackAction(-1) }
+                        SDL3.markFrameRedraw()
+                        return true
+                    }
+                    if fs_near(mx, my, fsMvNextX, fsMvNextY, fsMvNextR + mcPad) {
+                        fsPressId = 10
+                        if mvTrackAction != null { mvTrackAction(1) }
+                        SDL3.markFrameRedraw()
+                        return true
+                    }
+                    if fsMvSrcX >= 0.0 and self.hit_rect(mx, my, fsMvSrcX - 4.0 * fsScale, fsMvSrcY - 4.0 * fsScale, fsMvSrcW + 8.0 * fsScale, fsMvSrcH + 8.0 * fsScale) {
+                        fsPressId = 12
+                        if mvSourceAction != null { mvSourceAction() }
+                        SDL3.markFrameRedraw()
+                        return true
+                    }
+                    if fsMvBarX >= 0.0 and self.hit_rect(mx, my, fsMvBarX - 10.0 * fsScale, fsMvBarY, fsMvBarW + 20.0 * fsScale, fsMvBarH) {
+                        fsMvSeeking = true
+                        fsSeekLastRedrawMs = _int(times.ms())
+                        fs_update_mv_seek_from(mx)
+                        SDL3.markFrameRedraw()
+                        return true
+                    }
+                }
+                // ★ 底部播放控制条（在歌词之上 ⇒ 先判它；没点中按钮/进度条也吞掉，别把歌词跳了 ✗）
+                //   ★ v12：MV 播放时由 MV 自己的控制条接管，底条隐藏也不响应 ✓
+                if not fsMvActive and fsCtrlTop > 0.0 and my >= fsCtrlTop {
+                    float pad = 8.0 * fsScale
+                    if fs_near(mx, my, fsPlayX, fsPlayY, fsPlayR + pad) {
+                        fsPressId = 4
+                        // ★ v11：先 toggle 再收 MV —— 关闭 MV 会尝试续播，若先续播再 toggle 反而会把歌停掉 ✗
+                        if p is Player => w { w.toggle() }
+                        fs_stop_mv_if_any()
+                        SDL3.markFrameRedraw()
+                        return true
+                    }
+                    if fs_near(mx, my, fsPrevX, fsPrevY, fsPrevR + pad) {
+                        fsPressId = 3
+                        fs_stop_mv_if_any()
+                        if p is Player => w { w.prev() }
+                        SDL3.markFrameRedraw()
+                        return true
+                    }
+                    if fs_near(mx, my, fsNextX, fsNextY, fsNextR + pad) {
+                        fsPressId = 5
+                        fs_stop_mv_if_any()
+                        if p is Player => w { w.next() }
+                        SDL3.markFrameRedraw()
+                        return true
+                    }
+                    // 进度条：按在轨道（竖向放宽 12px）⇒ 开始拖 ✓
+                    if fsSeekX >= 0.0 and self.hit_rect(mx, my, fsSeekX - 12.0, fsSeekY, fsSeekW + 24.0, fsSeekH) {
+                        fsSeeking = true
+                        fsSeekLastRedrawMs = _int(times.ms())
+                        fs_update_seek_from(mx)
+                        SDL3.markFrameRedraw()
+                        return true
+                    }
+                    return true
+                }
+                // MV 在窗口内播放时：点视频区域/空白不跳歌词 ✓
+                if fsMvActive { return true }
+                // 歌词列（与 draw_fs 同算法：fsColW 居中）
+                float colW = fsColW
+                float colX = (fsW - colW) * 0.5
+                // 右下「回到当前句」（手翻歌词后才出现；存的是列内坐标 ⇒ 加 colX 换算到整窗 ✓）
+                if pillBackY >= 0.0 and self.hit_rect(mx, my, colX + pillBackX, pillBackY, 104.0, 26.0) {
+                    lrcWheel = 0.0
+                    SDL3.markFrameRedraw()
+                    return true
+                }
+                // 否则：点某句 ⇒ 跳到那一句（与浮层同口径 ✓）
+                if mx >= colX and mx <= colX + colW {
+                    self.jump_lyric(my)
+                }
+                SDL3.markFrameRedraw()
+            }
+            return true
+        }
+        return true                        // 其它事件也一律吞掉（全屏里整窗归它 ✓）
+    }
+
+    // ==================== 窗口事件（宿主转交 ✓）：浮层"失去焦点即收" ====================
+    //   返回 true = 这一击被浮层吃掉了（宿主别再往下发 ✓）
+    func fs_mv_keyword(): string {
+        if p is Player => q {
+            if q.count() == 0 { return "" }
+            return pl.strip_ext(q.current_name())
+        }
+        return ""
+    }
+
+    // ==================== ★ 2026-12-26：全屏歌词背景图（歌手图 → 专辑封面 → 意境图）====================
+    //   后台线程取图（不卡 UI ✓）→ 结果经 channel 回传 → 按需加载纹理 → draw_fs 铺满裁切并压暗 ✓
+    pri func ensure_fs_bg_tex(Renderer r) {
+        if fsBgPath == fsBgTexPath { return }
+        if fsBgTex != null { SDL3.destroyTexture(fsBgTex) }
+        fsBgTex = null
+        fsBgTexPath = fsBgPath
+        if fsBgPath == "" { return }
+        try {
+            Ptr[u8] tx = SDL3.loadImageTexture(r.handle, fsBgPath)
+            if tx != null { fsBgTex = tx }
+        } catch e {
+            fsBgTex = null
+            print("[fbg] 背景图加载失败：" + fsBgPath + "（" + e + "）\n")
+        }
+    }
+
+    pri func fs_bg_start(string key) {
+        string bdir = fbg.cache_dir()
+        string cp = fbg.cache_path(bdir, key)
+        fsBgList = []
+        fsBgIndex = 0
+        fsBgNextMs = 0
+        if fbg.cache_ok(cp) {
+            fsBgList.add(cp)
+            fsBgPath = cp
+            SDL3.markFrameRedraw()
+            print("[fbg] 背景图就绪：" + key + " → " + cp + "\n")
+        }
+        int tok = fbg.new_job()
+        Channel ch = threads.channel(64)
+        fsBgCh = ch
+        fsBgThread = threads.start(fs_bg_worker, key, bdir, ch, tok)
+        fsBgLoading = true
+        fsBgWait = 0
+    }
+
+    // ★ 2026-12-28：背景图线程的孤儿回收（旧逻辑换歌/超时直接 fsBgThread=null，不 join）
+    pri func park_fs_bg_orphan() {
+        if fsBgThread is Thread => ot { fsBgOrphans.add(ot) }
+    }
+
+    pri func reap_fs_bg_orphans() {
+        if fsBgOrphans.len() == 0 { return }
+        Array[Thread] keep = []
+        for fsBgOrphans to t {
+            if t is Thread {
+                if t.state() == "running" {
+                    keep.add(t)
+                } else {
+                    try { t.join() } catch e { util.ignore(e, "fsbg orphan join") }
+                }
+            }
+        }
+        fsBgOrphans = keep
+    }
+
+    pri func poll_fs_bg() {
+        if not fsBgLoading { return }
+        fsBgWait = fsBgWait + 1
+        bool done = false
+        bool gotNew = false
+        if fsBgCh is Channel => ch {
+            var m = ch.try_receive()
+            while m != null {
+                string s = _str(m)
+                if s == "__done__" {
+                    done = true
+                } eif s != "" and s != "null" {
+                    bool dup = false
+                    for fsBgList to px {
+                        if px == s { dup = true }
+                    }
+                    if not dup and fsBgList.len() < 20 {
+                        fsBgList.add(s)
+                        gotNew = true
+                    }
+                }
+                m = ch.try_receive()
+            }
+        }
+        if gotNew and fsBgList.len() > 0 {
+            if fsBgPath == "" {
+                fsBgIndex = 0
+                fsBgPath = fsBgList[0]
+                fsBgNextMs = 0
+                SDL3.markFrameRedraw()
+                print("[fbg] 背景图就绪：" + fsBgKey + " → " + fsBgPath + "\n")
+            }
+            print("[fbg] 背景图列表：" + fsBgKey + " 已备 " + _str(fsBgList.len()) + " 张\n")
+        }
+        string errstr = ""
+        if fsBgThread is Thread => t {
+            if t.state() == "error" { errstr = t.error() }
+        }
+        if not done and errstr == "" and fsBgWait <= tmo.FS_BG_TICKS { return }
+        fbg.new_job()   // ★ 2026-12-28：超时即作废旧令牌，后台线程在下一个检查点（1~2 拍内）退出
+        fsBgLoading = false
+        park_fs_bg_orphan()
+        fsBgThread = null
+        fsBgCh = null
+        reap_fs_bg_orphans()
+        if errstr != "" {
+            print("[fbg] 背景图未取到：" + fsBgKey + "（" + errstr + "）\n")
+        } eif fsBgList.len() == 0 {
+            print("[fbg] 背景图未取到：" + fsBgKey + "（没有可用高清图）\n")
+        }
+    }
+
+    // 点「播放 MV」：交给宿主（异步找直链 → 全屏歌词页内嵌播放 ✓，v31 起不再有独立小窗）
+    //   宿主没装回调时退回旧行为：浏览器搜 MV ✓
+    func open_mv_search(): bool {
+        string kw = fs_mv_keyword()
+        if kw == "" { return false }
+        if mvAction != null {
+            mvAction(kw)
+            return true
+        }
+        string url = "https://www.bing.com/search?q=" + net.urlEncode(kw + " MV")
+        bool ok = Sys.openWith(url)
+        if ok { self.flash_host("已在浏览器打开 MV 搜索：" + kw, 2500) }
+        else { self.flash_host("打开浏览器失败（这张系统里没找到默认浏览器？）", 3000) }
+        return ok
+    }
+
+    // 自绘：歌词浮层 / 全屏歌词（**同一套代码**：fsMode 只换底色、字号档与按钮，不动排版逻辑 ✓）
+    //   浮层：炭灰圆角卡 + 细边（深空黑主题下的配色）
+    //   全屏：不画卡片（底与唱片由 draw_fs 画好 ✓）
+    // ★ v26：把背景图裁成圆角卡片形状（逐行裁剪带，不依赖离屏圆角合成和自定义混合模式，Canvas 裁剪栈下稳定）
+    func is_fullscreen(): bool { return fsMode }
+
+    // 自检用：全屏进度条 0..1 比例对应的窗口坐标 ✓
+    func seek_x_for_dbg(float ratio): float {
+        if fsSeekW <= 1.0 { return -1.0 }
+        return fsSeekX + fsSeekW * ratio
+    }
+    func seek_y_for_dbg(): float { return fsSeekY + fsSeekH * 0.5 }
+
+    // ==================== ★★ 2026-10-11：音量 / 循环档的**读写口子**（宿主"记住上次用的"要用 ✓）====================
+    //   为什么要有这两个口子：这两个值在**本文件**里（滑块的 value / `q.loopMode` ✓），而"记住"
+    //   是宿主的事（设置文件归 dl_settings.leno ✓）—— 与 shutdown / queue_local 是同一条纪律：
+    //   **宿主只碰 PlayerBar，不直接摸 Player/控件** ✓
+    //   ⚠ 通知回调**只在用户动作里调**（拖音量、点循环 ✓ 见 notify_state 的调用点）；
+    //     启动套初值走 `set_volume_pct`（直接写滑块字段 ⇒ 不触发 on_change ⇒ 不会平白写盘 ✗ ✓）
+
+    // 播放器状态变了 ⇒ 通知宿主去落盘（宿主没给回调就什么也不做 ✓）
+}
+
+export func fs_bg_worker(string key, string bdir, any ch, int tok): int {
+    int n = fbg.fetch_batch_stream(key, bdir, 20, ch, tok)
+    if ch is Channel => c { c.send("__done__") }
+    return n
+}
+
+// 工厂：建条（自带扫目录 ✓；**不**替宿主加进布局 —— 加哪儿是宿主的事 ✓）
+//   imgDir 由宿主给（它已按 `dirs.join(dirs.res_dir(), "images")` 算好 ✓ ⇒ 打包后也一致 ✓）

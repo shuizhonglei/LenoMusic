@@ -1,0 +1,162 @@
+// test_mv.leno — MV 三源解析的离线回归（纯逻辑、不联网 ✓）
+// 跑：leno.exe test\test_mv.leno
+import "../mv_core.leno" as mv
+
+int passed = 0
+int failed = 0
+
+func check(string name, bool ok) {
+    if ok {
+        passed = passed + 1
+        print("  PASS  " + name)
+    } else {
+        failed = failed + 1
+        print("  FAIL  " + name)
+    }
+}
+
+func checkeq(string name, string got, string want) {
+    bool ok = got == want
+    check(name, ok)
+    if not ok {
+        print("       got  = " + got + " / want = " + want)
+    }
+}
+
+// 真实样本（字段原样，截掉无关内容）
+const NE_SEARCH = "{\"result\":{\"mvs\":[{\"id\":5436712,\"name\":\"晴天\",\"artistName\":\"周杰伦\",\"duration\":269000},{\"id\":2,\"name\":\"晴天（翻唱）\",\"artistName\":\"某网友\",\"duration\":100000}]}}"
+const NE_DETAIL = "{\"code\":200,\"data\":{\"brs\":{\"480\":\"http://vod.example/a.mp4\",\"720\":\"http://vod.example/b.mp4\"}}}"
+const KG_SEARCH = "{\"status\":1,\"data\":{\"info\":[{\"hash\":\"abc123\",\"filename\":\"晴天\",\"singername\":\"周杰伦\"}]}}"
+const KG_URL = "{\"mvdata\":{\"hd\":{\"downurl\":\"http://fsmv.example/mv.mkv\"}}}"
+const BILI_SEARCH = "{\"code\":0,\"data\":{\"result\":[{\"bvid\":\"BV1xx\",\"title\":\"<em class=\\\"keyword\\\">晴天</em> 周杰伦 MV\",\"author\":\"up\",\"duration\":\"4:56\"}]}}"
+const BILI_VIEW = "{\"code\":0,\"data\":{\"cid\":123456,\"title\":\"t\"}}"
+const BILI_PLAY = "{\"code\":0,\"data\":{\"durl\":[{\"url\":\"https://upos.example/v.mp4\"}]}}"
+
+main() {
+    // ① 网易云
+    var nr = mv.parse_netease_search(NE_SEARCH, 6)
+    check("网易云搜索条数", nr.len() == 2)
+    checkeq("网易云搜索 id", nr[0].id, "5436712")
+    checkeq("网易云搜索 歌手", nr[0].artist, "周杰伦")
+    checkeq("网易云直链优先 720", mv.parse_netease_url(NE_DETAIL), "http://vod.example/b.mp4")
+    checkeq("网易云直链空", mv.parse_netease_url("{}"), "")
+
+    // ② 酷狗
+    var kr = mv.parse_kugou_search(KG_SEARCH, 6)
+    check("酷狗搜索条数", kr.len() == 1)
+    checkeq("酷狗搜索 hash", kr[0].id, "abc123")
+    checkeq("酷狗直链", mv.parse_kugou_url(KG_URL), "http://fsmv.example/mv.mkv")
+
+    // ③ 哔哩哔哩（标题剥 <em> 标签 ✓）
+    var br = mv.parse_bili_search(BILI_SEARCH, 6)
+    check("B站搜索条数", br.len() == 1)
+    checkeq("B站标题剥标签", br[0].title, "晴天 周杰伦 MV")
+    checkeq("B站时长字段", br[0].duration, "4:56")
+    checkeq("B站 cid", mv.parse_bili_cid(BILI_VIEW), "123456")
+    checkeq("B站直链", mv.parse_bili_url(BILI_PLAY), "https://upos.example/v.mp4")
+
+    // ④ 匹配打分：歌名+歌手都对 20；歌手不对 5（会被筛掉 ✓）
+    check("匹配 双中", mv.match_score("晴天", "周杰伦", "晴天", "周杰伦") == 20)
+    check("匹配 歌手错", mv.match_score("晴天", "某网友", "晴天", "周杰伦") == 5)
+    check("匹配 B站标题含歌手", mv.match_score("晴天 周杰伦 MV", "up", "晴天", "周杰伦") == 20)
+
+    // ⑤ ★ v14：画质解析 + 多源统一挑最高画质
+    check("网易云画质 720", mv.parse_netease_quality(NE_DETAIL) == 720)
+    check("酷狗画质 hd=540", mv.parse_kugou_quality(KG_URL) == 540)
+    const BILI_1080 = "{\"code\":0,\"data\":{\"quality\":80,\"durl\":[{\"url\":\"https://upos.example/v1080.mp4\"}]}}"
+    check("B站画质 80→1080", mv.parse_bili_quality(BILI_1080) == 1080)
+    checkeq("画质标签 1080P", mv.quality_label(1080), "1080P")
+    checkeq("画质标签 540P", mv.quality_label(540), "540P")
+    Array[mv.MvCandidate] cs = [
+        new mv.MvCandidate(title = "晴天", artist = "周杰伦", src = "网易云音乐", url = "http://a/240.mp4", quality = 240, qlabel = "240P"),
+        new mv.MvCandidate(title = "晴天", artist = "周杰伦", src = "酷狗", url = "http://a/540.mkv", quality = 540, qlabel = "540P"),
+        new mv.MvCandidate(title = "晴天 周杰伦", artist = "up", src = "哔哩哔哩", url = "http://a/1080.mp4", quality = 1080, qlabel = "1080P")
+    ]
+    mv.MvCandidate top = mv.pick_best(cs)
+    checkeq("三源选最优 来源", top.src, "哔哩哔哩")
+    checkeq("三源选最优 画质", top.qlabel, "1080P")
+    mv.MvCandidate empty = mv.pick_best([])
+    check("无候选 直链为空", empty.url == "")
+
+    // ★ v31：换源候选 —— 已试过的源全部跳过（不联网也应立即返回空候选）
+    Array[string] allTried = ["网易云音乐", "酷狗", "哔哩哔哩", "哔哩哔哩 KTV版", "头条视频"]
+    mv.MvCandidate noneAll = mv.find_next_candidate("晴天 周杰伦", allTried)
+    check("换源：全部源已试过返回空且不联网", noneAll.url == "")
+    Array[string] triedDy = ["抖音"]
+    mv.MvCandidate noneDy = mv.find_next_candidate("https://v.douyin.com/iABCDEF/", triedDy)
+    check("换源：抖音已试过返回空", noneDy.url == "")
+    mv.MvCandidate noneKw = mv.find_next_candidate("", [])
+    check("换源：空关键词返回空", noneKw.url == "")
+
+    // ⑥ ★ v15：KTV 版筛选逻辑
+    check("B站时长 4:56", mv.parse_bili_duration("4:56") == 296)
+    check("B站时长 1:02:03", mv.parse_bili_duration("1:02:03") == 3723)
+    check("B站时长空", mv.parse_bili_duration("") == 0)
+    check("KTV 标题通过", mv.ktv_title_ok("周杰伦-晴天 KTV版"))
+    check("KTV 卡拉OK 通过", mv.ktv_title_ok("周杰伦-晴天 卡拉OK 字幕版"))
+    check("KTV 伴奏版允许兜底", mv.ktv_title_ok("周杰伦-晴天 KTV 伴奏"))
+    check("纯伴奏拒绝", not mv.ktv_title_ok("周杰伦-晴天 伴奏"))
+    check("KTV 翻唱拒绝", not mv.ktv_title_ok("周杰伦-晴天 KTV 翻唱"))
+
+    Array[mv.BiliRow] ktv1 = [
+        new mv.BiliRow(bvid = "BV1", title = "周杰伦-晴天 KTV 伴奏", author = "up", duration = "4:56"),
+        new mv.BiliRow(bvid = "BV2", title = "周杰伦《晴天》(KTV自制版)", author = "up", duration = "4:56")
+    ]
+    check("KTV 优先非伴奏", mv.best_ktv_row(ktv1, "晴天", "周杰伦") == 1)
+
+    Array[mv.BiliRow] ktv2 = [
+        new mv.BiliRow(bvid = "BV3", title = "朴树《平凡之路》KTV字幕版视频+伴奏", author = "up", duration = "10:02")
+    ]
+    check("KTV 仅伴奏时兜底", mv.best_ktv_row(ktv2, "平凡之路", "朴树") == 0)
+
+    Array[mv.BiliRow] ktv3 = [
+        new mv.BiliRow(bvid = "BV4", title = "田馥甄MV 专辑歌曲 KTV字幕 歌曲MV收录 让你一次看过瘾", author = "up", duration = "60:00"),
+        new mv.BiliRow(bvid = "BV5", title = "周杰伦-晴天 KTV 翻唱", author = "up", duration = "4:30"),
+        new mv.BiliRow(bvid = "BV6", title = "周杰伦-晴天 KTV", author = "up", duration = "4:50")
+    ]
+    check("KTV 过滤合集/翻唱", mv.best_ktv_row(ktv3, "晴天", "周杰伦") == 2)
+
+    Array[mv.BiliRow] ktv4 = [
+        new mv.BiliRow(bvid = "BV7", title = "周杰伦-晴天 KTV", author = "up", duration = "4:50")
+    ]
+    check("KTV 歌手不符拒绝", mv.best_ktv_row(ktv4, "晴天", "陈奕迅") < 0)
+    Array[mv.BiliRow] ktv5 = [
+        new mv.BiliRow(bvid = "BV8", title = "周杰伦-晴天 KTV", author = "up", duration = "")
+    ]
+    check("KTV 时长未知放行", mv.best_ktv_row(ktv5, "晴天", "周杰伦") == 0)
+
+    // ⑦ ★ v16：普通 MV 候选过滤、官方加权与多个候选排序
+    check("MV 标题通过", mv.bili_title_ok("周杰伦-晴天 官方MV 4K修复"))
+    check("MV 翻唱拒绝", not mv.bili_title_ok("周杰伦-晴天 翻唱"))
+    check("MV 纯伴奏拒绝", not mv.bili_title_ok("周杰伦-晴天 伴奏"))
+    check("MV 合集拒绝", not mv.bili_title_ok("周杰伦经典MV合集"))
+    check("MV 宣传片拒绝", not mv.bili_title_ok("2016全新巡演宣传片 小幸运版"))
+    check("MV DJ混音拒绝", not mv.bili_title_ok("买辣椒也用券-起风了(McYaoyao Electro Mix 2022)"))
+    check("MV 正常标题通过", mv.mv_title_ok("陈奕迅 - 富士山下 MV"))
+    int sOfficial = mv.bili_row_score("周杰伦-晴天 官方MV 4K修复", "up", "4:56", "晴天", "周杰伦", false)
+    int sPlain = mv.bili_row_score("周杰伦-晴天 MV", "up", "4:56", "晴天", "周杰伦", false)
+    check("MV 官方/高清标题加权", sOfficial > sPlain)
+    check("Cover 标题里的原唱不算匹配", mv.match_score("小幸运(cover田馥甄)", "简弘亦", "小幸运", "田馥甄") < 15)
+    check("正常官方标题含歌手可通过", mv.match_score("周杰伦-晴天 官方MV", "up", "晴天", "周杰伦") >= 15)
+    check("歌手字段匹配可通过", mv.match_score("小幸运", "田馥甄", "小幸运", "田馥甄") >= 15)
+    Array[mv.BiliRow] brank = [
+        new mv.BiliRow(bvid = "BV1", title = "周杰伦-晴天 翻唱", author = "up", duration = "4:30"),
+        new mv.BiliRow(bvid = "BV2", title = "周杰伦-晴天 MV", author = "up", duration = "4:50"),
+        new mv.BiliRow(bvid = "BV3", title = "周杰伦-晴天 官方MV 4K修复", author = "up", duration = "4:56"),
+        new mv.BiliRow(bvid = "BV4", title = "周杰伦-晴天 MV 合集", author = "up", duration = "90:00"),
+        new mv.BiliRow(bvid = "BV5", title = "陈奕迅-晴天 MV", author = "up", duration = "4:50")
+    ]
+    Array[int] top2 = mv.rank_bili_rows(brank, "晴天", "周杰伦", false, 2)
+    check("MV 候选排序取2个", top2.len() == 2)
+    check("MV 候选首选官方修复", top2.len() >= 1 and top2[0] == 2)
+    check("MV 候选过滤翻唱合集歌手错", top2.len() == 2 and top2[1] == 1)
+
+    if failed == 0 {
+        print("通过 " + _str(passed) + " / 失败 0")
+        print("test_mv passed")
+    } else {
+        print("通过 " + _str(passed) + " / 失败 " + _str(failed))
+        print("test_mv FAILED")
+        _exit(1)
+    }
+}

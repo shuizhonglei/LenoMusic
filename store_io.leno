@@ -1,0 +1,64 @@
+// store_io.leno — JSON 存储的原子写（★ 2026-12-28）
+//
+// 旧逻辑：四处存储（settings / history / favorites / mv_preload）直接 jsons.write_file 覆盖写；
+//   写到一半崩溃或断电会把文件写坏，load 又静默回落默认 ⇒ 设置 / 历史 / 收藏 / MV 缓存全丢。
+// 现在：
+//   ① 先写 <path>.tmp（写失败则原文件不动）；
+//   ② 原文件存在则改名为 <path>.bak（Windows 下 rename 不覆盖已存在目标，见 dl_engine 的改名写法）；
+//   ③ 再把 .tmp 改名为 <path>；改名失败则把 .bak 还原，保证原文件不丢；
+//   ④ 读：先读 <path>，缺失或解析失败再读 <path>.bak。
+import jsons
+import "./common_util.leno" as util   // ★ 2026-12-28：异常处理统一入口
+import files
+import dirs
+
+// 原子写 JSON：成功返回 true；失败不改动原文件
+export func write_json_atomic(string path, any data): bool {
+    string tmp = path + ".tmp"
+    string bak = path + ".bak"
+    try {
+        if files.exists(tmp) { files.delete(tmp) }
+        jsons.write_file(tmp, data)
+    } catch e {
+        return false
+    }
+    if not files.exists(tmp) { return false }
+    bool hadOld = files.exists(path)
+    if hadOld {
+        try {
+            if files.exists(bak) { files.delete(bak) }
+            dirs.rename(path, bak)
+        } catch e {
+            // 旧文件挪不走（被占用 / 权限）⇒ 不动它，直接失败（原文件完整）
+            try { if files.exists(tmp) { files.delete(tmp) } } catch e2 { util.ignore(e2, "drop tmp") }
+            return false
+        }
+    }
+    try {
+        dirs.rename(tmp, path)
+    } catch e {
+        // 新文件没换上去 ⇒ 把 .bak 还原回来
+        if hadOld {
+            try { dirs.rename(bak, path) } catch e2 { util.ignore(e2, "restore bak") }
+        }
+        try { if files.exists(tmp) { files.delete(tmp) } } catch e3 { util.ignore(e3, "drop tmp") }
+        return false
+    }
+    return true
+}
+
+// 读 JSON：主文件缺失 / 损坏时回退 .bak；都没有或都坏 ⇒ null（调用方按原口径回落默认）
+export func read_json(string path): any {
+    var d = read_one(path)
+    if d != null { return d }
+    return read_one(path + ".bak")
+}
+
+func read_one(string p): any {
+    if not files.exists(p) { return null }
+    try {
+        return jsons.read_file(p)
+    } catch e {
+        return null
+    }
+}

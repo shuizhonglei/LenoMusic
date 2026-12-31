@@ -4,14 +4,20 @@
 //   Linux `$XDG_CONFIG_HOME`）：**测完把原内容写回去**，不留痕 ✓
 //   （与 test_settings 同一套思路：读写必须真的过一遍文件系统才算测过 ✓）
 // 跑：build\leno.exe test\test_history.leno
+import dirs
+import files
 import jsons
 import "../dl_history.leno" as hist
 
 main() {
+    // ★ 2026-12-28：测试隔离到临时目录（不碰真实 %APPDATA%\LenoMusicDl；_env 写模式）
+    string tdir = dirs.join(_tmpdir(), "lenomusic_test_history")
+    dirs.mkdir_p(tdir)
+    _env("LENOMUSIC_DATA_DIR", tdir)
     print("=== 下载历史（真文件）===")
     print("   " + hist.store_path())
 
-    Array[Array[string]] keep = hist.load()          // 先记下原来的（测完放回去 ✓）
+    Array[hist.HistoryItem] keep = hist.load()          // 先记下原来的（测完放回去 ✓）
 
     // ① 清空
     hist.clear()
@@ -21,7 +27,7 @@ main() {
     hist.append([hist.mkrow("A - 甲", "flac", "10.00 MB", "完成", "D:\\m\\A.flac", 1791552000)])
     hist.append([hist.mkrow("B - 乙", "mp3", "4.00 MB", "失败：取直链失败", "", 1791552100)])
     hist.append([hist.mkrow("C - 丙", "lrc", "-", "完成", "D:\\m\\C.lrc", 1791552200)])
-    Array[Array[string]] got = hist.load()
+    Array[hist.HistoryItem] got = hist.load()
     assert_eq(got.len(), 3)
     assert_eq(hist.hlabel(got[0]), "C - 丙")
     assert_eq(hist.hext(got[0]), "lrc")
@@ -34,28 +40,40 @@ main() {
 
     // ③ 删一条：按**当前顺序**的下标 ✓；越界给 false（不抛 ✓）
     assert_eq(hist.remove_at(1), true)
-    Array[Array[string]] after = hist.load()
+    Array[hist.HistoryItem] after = hist.load()
     assert_eq(after.len(), 2)
     assert_eq(hist.hlabel(after[0]), "C - 丙")
     assert_eq(hist.hlabel(after[1]), "A - 甲")        // 中间那条被删掉 ✓
     assert_eq(hist.remove_at(99), false)
 
     // ④ 上限：一次塞 MAX_ITEMS+5 条 ⇒ 只留 MAX_ITEMS，且**丢的是最新的尾部**（先来的保住 ✓）
-    Array[Array[string]] many = []
+    Array[hist.HistoryItem] many = []
     int i = 0
     while i < hist.MAX_ITEMS + 5 {
         many.add(hist.mkrow("item " + _str(i), "mp3", "1.00 MB", "完成", "p", 1791552000))
         i = i + 1
     }
     hist.append(many)
-    Array[Array[string]] capped = hist.load()
+    Array[hist.HistoryItem] capped = hist.load()
     assert_eq(capped.len(), hist.MAX_ITEMS)
     assert_eq(hist.hlabel(capped[0]), "item 0")
     assert_eq(hist.hlabel(capped[hist.MAX_ITEMS - 1]), "item " + _str(hist.MAX_ITEMS - 1))
 
-    // ⑤ 坏文件 ⇒ 空数组（**不抛** ✓ 历史坏了不该拦着应用起不来）
+    // ⑤ 旧 v1 数组格式兼容：六段数组记录仍可读取
+    string legacy = "{\"version\":1,\"items\":[[\"旧歌 - 歌手\",\"mp3\",\"3.20 MB\",\"完成\",\"D:\\\\m\\\\old.mp3\",\"1791552000\"]]}"
+    assert_eq(jsons.write_text(hist.store_path(), legacy), true)
+    Array[hist.HistoryItem] old = hist.load()
+    assert_eq(old.len(), 1)
+    assert_eq(old[0].label, "旧歌 - 歌手")
+    assert_eq(old[0].path, "D:\\m\\old.mp3")
+    assert_eq(hist.htime_text(old[0]).len(), 16)
+
+    // ⑥ 坏文件：原子写引入 .bak 回退 —— 主文件坏 + .bak 正常 ⇒ 读回备份；两者都坏 ⇒ 空数组（**不抛** ✓）
     assert_eq(jsons.write_text(hist.store_path(), "{ 这不是 json"), true)
-    assert_eq(hist.load().len(), 0)
+    assert_eq(hist.load().len() > 0, true)                           // 主文件坏 ⇒ 回退 .bak（上一份记录）
+    assert_eq(jsons.write_text(hist.store_path() + ".bak", "{ 坏备份"), true)
+    assert_eq(hist.load().len(), 0)                                  // 主文件与 .bak 都坏 ⇒ 空数组
+    try { files.delete(hist.store_path() + ".bak") } catch e { string _ig = "no bak" }
 
     // ⑥ 还原用户原来的历史（先清空再按原顺序 append ⇒ 次序原样 ✓）
     hist.clear()

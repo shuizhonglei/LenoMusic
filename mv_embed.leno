@@ -1,0 +1,746 @@
+// mv_embed.leno — 在主窗口全屏 MV 框内嵌播放 MV（Windows）
+//
+// 设计（v31：移除 MV 大屏/小窗/缩小还原后精简）：
+//   · ffplay 后台启动（CREATE_NO_WINDOW），无控制台窗口；
+//   · 按 PID 找到 ffplay 窗口后 SetParent 嵌入主窗口，位置/尺寸由宿主按全屏 MV 框同步；
+//   · 暂停/继续用 NtSuspendProcess/NtResumeProcess；暂停期间宿主不调用任何跨进程窗口 API，
+//     避免 ffplay 消息循环被冻结时拖死主窗口 UI；
+//   · stop() 只 TerminateProcess + CloseHandle，不先跨进程 ShowWindow/SetParent。
+import ffi
+import "./common_util.leno" as util   // ★ 2026-12-28：异常处理统一入口
+import strings
+import files
+import dirs
+import Sys
+import "./mv_launch.leno" as mv
+import times
+import threads
+
+clib kernel32 {
+    i32 CreateProcessW(Ptr lpApplicationName, Ptr lpCommandLine, Ptr lpProcessAttributes,
+                       Ptr lpThreadAttributes, i32 bInheritHandles, u32 dwCreationFlags,
+                       Ptr lpEnvironment, Ptr lpCurrentDirectory, Ptr lpStartupInfo, Ptr lpProcessInformation)
+    i32 CloseHandle(Ptr h)
+    Ptr CreateFileW(Ptr lpFileName, u32 dwDesiredAccess, u32 dwShareMode, Ptr lpSecurityAttributes,
+                    u32 dwCreationDisposition, u32 dwFlagsAndAttributes, Ptr hTemplateFile)
+    i32 SetHandleInformation(Ptr hObject, u32 dwMask, u32 dwFlags)
+    i32 TerminateProcess(Ptr hProcess, u32 uExitCode)
+    i32 GetExitCodeProcess(Ptr hProcess, Ptr lpExitCode)
+    i32 GetCurrentProcessId()
+    u32 GetLastError()
+    u32 WaitForSingleObject(Ptr hHandle, u32 dwMilliseconds)
+}
+
+clib ntdll {
+    i32 NtSuspendProcess(Ptr processHandle)
+    i32 NtResumeProcess(Ptr processHandle)
+}
+
+clib user32 {
+    i32 EnumWindows(Ptr lpEnumFunc, Ptr lParam)
+    i32 GetWindowThreadProcessId(Ptr hWnd, Ptr lpdwProcessId)
+    i32 IsWindowVisible(Ptr hWnd)
+    i32 IsWindow(Ptr hWnd)
+    i32 GetWindowRect(Ptr hWnd, Ptr lpRect)
+    Ptr SetParent(Ptr hWndChild, Ptr hWndNewParent)
+    Ptr GetParent(Ptr hWnd)
+    i64 GetWindowLongPtrW(Ptr hWnd, i32 nIndex)
+    i64 SetWindowLongPtrW(Ptr hWnd, i32 nIndex, i64 dwNewLong)
+    i32 SetWindowPos(Ptr hWnd, Ptr hWndInsertAfter, i32 X, i32 Y, i32 cx, i32 cy, u32 uFlags)
+    i32 ShowWindowAsync(Ptr hWnd, i32 nCmdShow)
+    i32 SetForegroundWindow(Ptr hWnd)
+    Ptr GetForegroundWindow()
+    i64 SendMessageTimeoutW(Ptr hWnd, u32 Msg, i64 wParam, i64 lParam, u32 fuFlags, u32 uTimeout, Ptr lpdwResult)
+}
+
+cfunc _EnumCbT(Ptr[u8] hwnd, Ptr[u8] lp): i32
+
+const CREATE_NO_WINDOW = 0x08000000
+const STILL_ACTIVE = 259
+const SWP_NOZORDER = 0x0004
+const SWP_NOACTIVATE = 0x0010
+const SWP_SHOWWINDOW = 0x0040
+const GWL_STYLE = -16
+const GWL_EXSTYLE = -20
+const WS_CHILD = 0x40000000
+const WS_VISIBLE = 0x10000000
+const WS_CLIPSIBLINGS = 0x04000000
+const WS_CLIPCHILDREN = 0x02000000
+const WS_CAPTION = 0x00C00000
+const WS_THICKFRAME = 0x00040000
+const WS_MINIMIZEBOX = 0x00020000
+const WS_MAXIMIZEBOX = 0x00010000
+const WS_SYSMENU = 0x00080000
+const WS_BORDER = 0x00800000
+const WS_POPUP = 0x80000000
+const WS_TABSTOP = 0x00010000
+const SMTO_BLOCK = 0x0001
+const SMTO_ABORTIFHUNG = 0x0002
+
+// ★ 2026-12-30 P0-1 修复：这些 FFI buffer / callback / 窗口句柄现在会被 worker 线程（EnumWindows 回调）读写。
+//   LenoLang 的模块级 var 是进程级共享、GC 是线程级 ⇒ 子线程写 Ptr/句柄会触发运行时错误（悬空指针）。
+//   改成 thread_local（每线程一份）：worker 线程首次 ensure_init 会建自己那份 buffer/callback，EnumWindows
+//   回调写的是 worker 自己的 gFound，不再跨线程污染主线程槽。
+thread_local var gCb = null
+thread_local Ptr[u8] gPidBuf = null
+thread_local Ptr[u8] gRectBuf = null
+thread_local Ptr[u8] gCodeBuf = null
+thread_local Ptr[u8] gFound = null
+thread_local int gEnumPid = 0
+thread_local int gBestArea = 0
+
+// 当前会话
+int gPid = 0
+Ptr[u8] gProc = null
+bool gPaused = false
+int gLastX = -99999
+int gLastY = -99999
+int gLastW = -1
+int gLastH = -1
+string gLastErr = ""
+// ★ 2026-12-30 P0-1：跨进程窗口操作移到后台 worker 线程（EnumWindows/SetParent/SetWindowPos 阻塞只发生在 worker，
+//   不拖住 UI 线程）。worker 只经命令 channel 收 pid/矩形快照，不读 gProc 等共享句柄，避免 use-after-free。
+Channel? gWinCh = null          // UI → window worker 命令通道
+Channel? gWinBack = null        // window worker → UI 回传通道（"attached" 嵌入完成 / "detached" 已摘除父子）
+Thread? gWinThread = null       // window worker 线程句柄
+Array[Thread] gWinOrphans = []  // 被换代替换掉的旧 worker，由 reap() 在 tick 里 join 回收
+int gGen = 0                    // ffplay 进程代次：begin() 成功 +1，worker 据此丢弃过期命令
+bool gAttachedFlag = false      // UI 侧"已嵌入"标志（由 drain_attached 消费）
+bool gDetachedFlag = false      // UI 侧"已摘除父子"标志（由 set_paused 等待消费）
+
+func ensure_init() {
+    if gCb != null { return }
+    gPidBuf = ffi.malloc(4)
+    gRectBuf = ffi.malloc(16)
+    gCodeBuf = ffi.malloc(4)
+    ffi.write_int(gPidBuf, 0, 0)
+    ffi.write_int(gCodeBuf, 0, 0)
+    gCb = ffi.callback(_enum_cb, _EnumCbT)
+}
+
+// 只按 PID + 可见 + 面积挑最大窗口：不调 GetWindowTextW（跨进程取标题在目标繁忙时会阻塞 UI）
+func _enum_cb(Ptr[u8] hwnd, Ptr[u8] lp): int {
+    if gPidBuf == null { return 1 }
+    ffi.write_int(gPidBuf, 0, 0)
+    user32 u = ffi.load("user32.dll")
+    u.GetWindowThreadProcessId(hwnd, gPidBuf)
+    int pid = ffi.read_int(gPidBuf, 0)
+    if pid != gEnumPid { return 1 }
+    if u.IsWindowVisible(hwnd) == 0 { return 1 }
+    u.GetWindowRect(hwnd, gRectBuf)
+    int l = ffi.read_int(gRectBuf, 0)
+    int t = ffi.read_int(gRectBuf, 4)
+    int r = ffi.read_int(gRectBuf, 8)
+    int b = ffi.read_int(gRectBuf, 12)
+    int area = (r - l) * (b - t)
+    if area < 8000 { return 1 }
+    if area > gBestArea {
+        gBestArea = area
+        gFound = hwnd
+    }
+    return 1
+}
+
+// 主程序自己的可见顶层窗口（最大面积那个）
+export func main_hwnd(): Ptr[u8] {
+    ensure_init()
+    user32 u = ffi.load("user32.dll")
+    kernel32 k = ffi.load("kernel32.dll")
+    gEnumPid = k.GetCurrentProcessId()
+    gFound = null
+    gBestArea = 0
+    u.EnumWindows(gCb, null)
+    Ptr[u8] res = gFound
+    gFound = null
+    return res
+}
+
+func find_mv_hwnd(int pid): Ptr[u8] {
+    ensure_init()
+    user32 u = ffi.load("user32.dll")
+    gEnumPid = pid
+    gFound = null
+    gBestArea = 0
+    int _ew = u.EnumWindows(gCb, null)
+    Ptr[u8] res = gFound
+    gFound = null
+    return res
+}
+
+// 用带超时的 WM_NULL 探测目标窗口线程是否在抽消息：最多等 ms 毫秒，不会无限卡住
+func _responsive(Ptr[u8] hwnd, int ms): bool {
+    if hwnd == null { return false }
+    user32 u = ffi.load("user32.dll")
+    ffi.write_int(gRectBuf, 0, 0)
+    ffi.write_int(gRectBuf, 8, 0)
+    int rr = u.SendMessageTimeoutW(hwnd, 0, 0, 0, SMTO_BLOCK | SMTO_ABORTIFHUNG, ms, gRectBuf)
+    return rr != 0
+}
+
+// B 站直链要带 Referer 才不 403；给 ffplay / ffprobe 统一补请求头
+func media_http_opts(string url): string {
+    string low = url.to_lower()
+    if strings.has(low, "bilivideo.com") or strings.has(low, "bilibili") {
+        return " -user_agent LenoMusic/1.0 -referer https://www.bilibili.com/"
+    }
+    return ""
+}
+
+export func last_error(): string { return gLastErr }
+
+// 后台启动 ffplay（无控制台窗口）；成功返回 PID，失败返回 0
+export func begin(string url, string title, int w0, int h0, float start_sec, int vol): int {
+    ensure_init()
+    stop()
+    gLastErr = ""
+    if url == "" { gLastErr = "MV 地址为空"; return 0 }
+    string ff = mv.find_ffplay()
+    if ff == "" { gLastErr = "没找到 ffplay.exe"; return 0 }
+    // ★ 2026-12-28：MV 音量跟随应用音量（旧逻辑硬编码 -volume 65）
+    int vv = vol
+    if vv < 0 { vv = 0 }
+    if vv > 100 { vv = 100 }
+    int ww = w0
+    int hh = h0
+    if ww < 320 { ww = 960 }
+    if hh < 180 { hh = 540 }
+    string ttl = title.replace("\"", "").replace("\n", " ").replace("\r", " ")
+    if ttl.len() > 80 { ttl = ttl.slice(0, 80) }
+    string ssArg = ""
+    if start_sec > 0.2 { ssArg = " -ss " + _str(start_sec) }
+    // 全程无边框 + 先放到屏幕外，等宿主 SetParent/摆位后再显示
+    // ★ 2026-12-30：解码/缓冲参数调优 —— 软解跟不上时丢帧保音画同步、实时流不限制输入缓冲、
+    //   缩小探测体积与分析时长以缩短起播时间；loglevel error 留错误信息（配合 stderr 重定向）
+    string cmd = "\"" + ff + "\" -loglevel error -framedrop -infbuf -probesize 1048576 -analyzeduration 1000000 -autoexit -volume " + _str(vv) + ssArg + media_http_opts(url) + " -x " + _str(ww) + " -y " + _str(hh)
+        + " -noborder -left -3000 -top -3000 -window_title \"" + ttl + "\" \"" + url + "\""
+    Ptr[u8] si = ffi.malloc(104)
+    Ptr[u8] pi = ffi.malloc(24)
+    Ptr[u16] lp = ffi.utf8_to_utf16(ff)
+    Ptr[u16] cmdp = ffi.utf8_to_utf16(cmd)
+    string tmpDir = Sys.env("TEMP")
+    if tmpDir == "" { tmpDir = "." }
+    string logPath = dirs.join(tmpDir, "leno_mv_ffplay.log")
+    Ptr[u16] lpLog = ffi.utf8_to_utf16(logPath)
+    Ptr[u8] hErr = null
+    int ok = 0
+    int pid = 0
+    try {
+        int i = 0
+        while i < 26 {
+            ffi.write_int(si, i * 4, 0)
+            i = i + 1
+        }
+        ffi.write_int(si, 0, 104)
+        // 首帧窗口用 SW_SHOWNOACTIVATE 显示（STARTF_USESHOWWINDOW|STARTF_USESTDHANDLES, wShowWindow=4），不抢主窗口焦点
+        ffi.write_int(si, 60, 0x101)
+        ffi.write_int(si, 64, 4)
+        ffi.write_int(pi, 0, 0)
+        ffi.write_int(pi, 8, 0)
+        ffi.write_int(pi, 16, 0)
+        ffi.write_int(pi, 20, 0)
+        kernel32 k = ffi.load("kernel32.dll")
+        // ★ 2026-12-30：ffplay stdout/stderr 都重定向到临时日志（与 probe_duration 同口径），
+        //   排障"卡死/起播失败"时有据可查；STARTF_USESTDHANDLES 下两个句柄都设有效，避免 stdout=NULL。
+        hErr = k.CreateFileW(lpLog, 0x40000000, 3, null, 2, 0x80, null)
+        if hErr != null {
+            k.SetHandleInformation(hErr, 1, 1)
+            ffi.write_ptr(si, 88, hErr)      // hStdOutput
+            ffi.write_ptr(si, 96, hErr)      // hStdError
+        }
+        ok = k.CreateProcessW(lp, cmdp, null, null, 0, CREATE_NO_WINDOW, null, null, si, pi)
+        if ok > 0 {
+            pid = ffi.read_int(pi, 16)
+            Ptr[u8] hp = ffi.read_ptr(pi, 0)
+            Ptr[u8] ht = ffi.read_ptr(pi, 8)
+            gProc = hp
+            if ht != null { k.CloseHandle(ht) }
+        } else {
+            gLastErr = "启动 ffplay 失败（错误码 " + _str(k.GetLastError()) + "）"
+        }
+    } catch e {
+        gLastErr = "启动 ffplay 异常：" + _str(e)
+        pid = 0
+    } finally {
+        if hErr != null {
+            kernel32 kf = ffi.load("kernel32.dll")
+            kf.CloseHandle(hErr)
+        }
+        ffi.free(si)
+        ffi.free(pi)
+        ffi.free(lp)
+        ffi.free(cmdp)
+        ffi.free(lpLog)
+    }
+    if pid <= 0 {
+        if gProc != null {
+            kernel32 kc = ffi.load("kernel32.dll")
+            kc.CloseHandle(gProc)
+            gProc = null
+        }
+        return 0
+    }
+    gPid = pid
+    gPaused = false
+    gLastX = -99999
+    gLastY = -99999
+    gLastW = -1
+    gLastH = -1
+    print("[mv-embed] 启动 ffplay 后台 pid=" + _str(pid) + "（无控制台窗口）\n")
+    return pid
+}
+
+export func is_running(): bool {
+    if gPid <= 0 { return false }
+    if gProc == null { return false }
+    kernel32 k = ffi.load("kernel32.dll")
+    ffi.write_int(gCodeBuf, 0, 0)
+    int ok = k.GetExitCodeProcess(gProc, gCodeBuf)
+    if ok == 0 { return false }
+    int code = ffi.read_int(gCodeBuf, 0)
+    return code == STILL_ACTIVE
+}
+
+// v31：暂停/继续用 NtSuspendProcess/NtResumeProcess（同步生效、不依赖 ffplay 键盘焦点）；
+//      暂停期间宿主不得调用同步/MoveWindow/SetParent 等跨进程窗口 API（sync 会直接返回）。
+// ★ 2026-12-30 暂停止血：暂停挂起整个 ffplay 进程时，它仍是主窗口的跨进程子窗口 ⇒ 系统在同步子窗口
+//   （resize/重绘/焦点）时会阻塞主线程且无超时，偶发卡死。现在暂停前先让 worker 摘除父子关系（SetParent
+//   回桌面 + 隐藏），挂起后主窗口不再被"挂起的子窗口"拖死；恢复时重新嵌入。
+export func set_paused(bool on): bool {
+    if on == gPaused { return true }
+    if gPid <= 0 or not is_running() or gProc == null { return false }
+    ntdll nt = ffi.load("ntdll.dll")
+    int r = 0
+    if on {
+        // 先让 worker 摘除父子关系（最多等 200ms）；窗口未嵌入/worker 未就绪则跳过，直接挂起兜底
+        if gWinCh is Channel => ch { ch.send(["pause", gGen]) }
+        _wait_detached(200)
+        r = nt.NtSuspendProcess(gProc)
+    } else {
+        r = nt.NtResumeProcess(gProc)
+        // 恢复后再让 worker 重新嵌入（不阻塞：嵌入由 worker 循环完成）
+        if gWinCh is Channel => ch { ch.send(["resume", gGen]) }
+    }
+    if r != 0 {
+        print("[mv-embed] " + (if on then "暂停" else "继续") + " MV 失败 status=" + _str(r) + "\n")
+        return false
+    }
+    gPaused = on
+    print("[mv-embed] " + (if on then "暂停" else "继续") + " MV\n")
+    return true
+}
+
+// 用 ffprobe（无窗口）读 MV 总时长（秒）；失败返回 0.0
+//   ★ 2026-12-28：不再经 cmd /c 拼命令行 —— URL 里的 & | > < ^ % 会被 cmd 解释，构成命令注入面
+//   （抖音分享链接、第三方接口返回的地址都会走到这里）。现在用 CreateProcessW 直接起 ffprobe，
+//   stdout 通过可继承的文件句柄重定向到临时文件（STARTF_USESTDHANDLES），全程不经 shell。
+export func probe_duration(string url): float {
+    if url == "" { return 0.0 }
+    string ff = mv.find_ffplay()
+    if ff == "" { return 0.0 }
+    string probe = dirs.join(dirs.dirname(ff), "ffprobe.exe")
+    if not files.exists(probe) { return 0.0 }
+    string tmp = Sys.env("TEMP")
+    if tmp == "" { tmp = "." }
+    kernel32 k = ffi.load("kernel32.dll")
+    string outpath = dirs.join(tmp, "leno_mv_dur_" + _str(k.GetCurrentProcessId()) + ".txt")
+    try { files.delete(outpath) } catch e { util.ignore(e, "no old probe file") }
+    // 只接受 http/https 链接；双引号去掉（CreateProcessW 命令行里用引号包裹 URL）
+    string qurl = url.replace("\"", "").trim()
+    if not (qurl.starts_with("http://") or qurl.starts_with("https://")) { return 0.0 }
+    string cmd = "\"" + probe + "\" -v error" + media_http_opts(qurl) + " -show_entries format=duration -of default=nw=1:nk=1 \"" + qurl + "\""
+    Ptr[u8] si = ffi.malloc(104)
+    Ptr[u8] pi = ffi.malloc(24)
+    Ptr[u16] lp = ffi.utf8_to_utf16(probe)
+    Ptr[u16] cmdp = ffi.utf8_to_utf16(cmd)
+    Ptr[u16] lpOut = ffi.utf8_to_utf16(outpath)
+    Ptr[u8] hOut = null
+    float dur = 0.0
+    try {
+        // ① 输出文件句柄（GENERIC_WRITE | 共享读写 | CREATE_ALWAYS | NORMAL）并设为可继承
+        hOut = k.CreateFileW(lpOut, 0x40000000, 3, null, 2, 0x80, null)
+        if hOut != null {
+            int _shi = k.SetHandleInformation(hOut, 1, 1)
+        }
+        int i = 0
+        while i < 26 {
+            ffi.write_int(si, i * 4, 0)
+            i = i + 1
+        }
+        ffi.write_int(si, 0, 104)
+        // STARTF_USESHOWWINDOW | STARTF_USESTDHANDLES；wShowWindow = SW_SHOWNOACTIVATE
+        ffi.write_int(si, 60, 0x101)
+        ffi.write_int(si, 64, 4)
+        if hOut != null {
+            ffi.write_ptr(si, 88, hOut)      // hStdOutput
+            ffi.write_ptr(si, 96, hOut)      // hStdError
+        }
+        ffi.write_int(pi, 0, 0)
+        ffi.write_int(pi, 8, 0)
+        ffi.write_int(pi, 16, 0)
+        ffi.write_int(pi, 20, 0)
+        // bInheritHandles = 1（让子进程拿到 hOut）；CREATE_NO_WINDOW 不弹黑窗
+        int ok = k.CreateProcessW(lp, cmdp, null, null, 1, CREATE_NO_WINDOW, null, null, si, pi)
+        if ok > 0 {
+            Ptr[u8] hp = ffi.read_ptr(pi, 0)
+            Ptr[u8] ht = ffi.read_ptr(pi, 8)
+            if ht != null { k.CloseHandle(ht) }
+            // ★ 2026-12-30：时长探测超时 9000ms → 3000ms。失败返回 0（进度条显示 --:--、禁止拖拽），
+            //   不再让"点 MV → 开播"被最长 9 秒的 ffprobe 卡在回传之前。
+            int wr = k.WaitForSingleObject(hp, 3000)
+            if wr != 0 { k.TerminateProcess(hp, 1) }
+            if hp != null { k.CloseHandle(hp) }
+        }
+        if hOut != null { k.CloseHandle(hOut) }
+        hOut = null
+        if files.exists(outpath) {
+            try {
+                string raw = files.read(outpath)
+                string s = strings.trim(raw)
+                if s != "" {
+                    Array[string] ls = strings.split(s, "\n")
+                    int j = 0
+                    while j < ls.len() and dur <= 0.0 {
+                        string one = strings.trim(ls[j].replace("\r", ""))
+                        if one != "" {
+                            try {
+                                float d = _float(one)
+                                if d > 0.0 { dur = d }
+                            } catch e2 { util.ignore(e2, "not a number") }
+                        }
+                        j = j + 1
+                    }
+                }
+            } catch e3 { util.ignore(e3, "read probe out failed") }
+        }
+    } catch e4 {
+        dur = 0.0
+    } finally {
+        if hOut != null { k.CloseHandle(hOut) }
+        ffi.free(si)
+        ffi.free(pi)
+        ffi.free(lp)
+        ffi.free(cmdp)
+        ffi.free(lpOut)
+        try { files.delete(outpath) } catch e5 { util.ignore(e5, "cleanup probe file") }
+    }
+    print("[mv-embed] MV 时长探测 " + _str(_int(dur)) + "s\n")
+    return dur
+}
+
+// ★ 2026-12-30 P0-1：sync 改为"投递布局命令"—— 只做去重 + 入队，立即返回，不做任何跨进程窗口调用。
+//   真正的 EnumWindows/SetParent/SetWindowPos 由后台 worker 线程执行，阻塞不拖 UI 线程。
+//   主窗口句柄由 worker 内部 main_hwnd() 自行获取（避免跨线程传 Ptr）。
+export func sync(int x, int y, int w, int h): bool {
+    if gPaused { return false }
+    if gPid <= 0 { return false }
+    if not is_running() { return false }
+    if w < 80 or h < 45 { return false }
+    // 去重：四元组未变则跳过（begin 换代时已重置为 -99999，保证新进程重新投递）
+    if x == gLastX and y == gLastY and w == gLastW and h == gLastH { return true }
+    gLastX = x
+    gLastY = y
+    gLastW = w
+    gLastH = h
+    ensure_win_worker()
+    if gWinCh is Channel => ch {
+        ch.send(["layout", gGen, gPid, x, y, w, h])
+    }
+    return true
+}
+
+// ★ 2026-12-30 P0-1：懒启动窗口 worker 线程（第一次 layout 时创建）
+func ensure_win_worker() {
+    if gWinThread != null { return }
+    gWinCh = threads.channel(16)
+    gWinBack = threads.channel(4)
+    gWinThread = threads.start(_win_worker, gWinCh, gWinBack)
+}
+
+// ★ 2026-12-30 P0-1：后台窗口线程 —— 只做跨进程窗口操作（EnumWindows/SetParent/SetWindowPos）。
+//   命令数组：[op, gen, pid, x, y, w, h]；op ∈ {"layout", "stop"}。
+//   不读 gProc/gHwnd/gMain/gPaused 等 UI 侧共享状态；hwnd/embedded/backoff/main 全是本线程局部变量，
+//   从根上避免 use-after-free 与跨线程共享句柄竞争。
+//   ★ 2026-12-30 修复（无画面根因）：worker 记住目标后**内部循环重试**嵌入，不再依赖 UI 线程反复投递命令。
+//     ffplay 要联网+解码首帧才创建窗口（0.5~2s），旧逻辑只在收到命令时试一次 find_mv_hwnd，
+//     找不到就永久放弃 ⇒ 窗口停在 -3000,-3000 屏幕外 ⇒ 无画面。现在每 30ms 重试直到嵌入成功。
+func _win_worker(any cmdCh, any backCh): int {
+    Ptr[u8] wMain = null
+    Ptr[u8] wHwnd = null
+    bool wEmbedded = false
+    bool wDetached = false      // ★ 暂停摘除态：暂停时把 ffplay 窗口 SetParent 回桌面并隐藏，避免挂起进程后
+                                //   跨进程父子窗口同步卡死主线程；恢复时重新嵌入
+    int wBackoff = 0
+    bool wShowLogged = false
+    // 待处理目标：收到 layout 后持续重试，直到嵌入成功或换代
+    bool haveTarget = false
+    int tPid = 0
+    int tX = 0
+    int tY = 0
+    int tW = 0
+    int tH = 0
+    int wPid = 0              // 当前正在处理的进程 pid，用于检测换进程
+    int wLastX = -99999
+    int wLastY = -99999
+    int wLastW = -1
+    int wLastH = -1
+    while true {
+        // ① 排空命令（非阻塞 try_receive：stop 立即退出、layout 更新目标、换代丢弃）
+        var m = null
+        if cmdCh is Channel => cch { m = cch.try_receive() }
+        while m != null {
+            if m is Array => a {
+                string op = _str(a[0])
+                if op == "stop" { return 0 }
+                if op == "pause" {
+                    // 暂停前摘除父子关系：ffplay 窗口 SetParent 回桌面 + 隐藏，避免挂起后系统同步子窗口卡主线程
+                    if wEmbedded and wHwnd != null {
+                        user32 uu = ffi.load("user32.dll")
+                        if uu.IsWindow(wHwnd) != 0 {
+                            uu.SetParent(wHwnd, null)
+                            uu.ShowWindowAsync(wHwnd, 0)       // SW_HIDE
+                        }
+                    }
+                    wEmbedded = false
+                    wDetached = true
+                    if backCh is Channel => bcp { bcp.send("detached") }
+                }
+                if op == "resume" {
+                    // 恢复：重新把 ffplay 窗口嵌回主窗口并显示/摆位
+                    if wDetached and wHwnd != null {
+                        if wMain == null { wMain = main_hwnd() }
+                        user32 ur = ffi.load("user32.dll")
+                        if wMain != null and ur.IsWindow(wHwnd) != 0 {
+                            ur.SetParent(wHwnd, wMain)
+                            ur.ShowWindowAsync(wHwnd, 5)       // SW_SHOW
+                            ur.SetWindowPos(wHwnd, null, tX, tY, tW, tH, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW | 0x4000)
+                            wEmbedded = true
+                        }
+                    }
+                    wDetached = false
+                    if backCh is Channel => bcr { bcr.send("attached") }
+                }
+                if op == "layout" {
+                    int gen = _int(a[1])
+                    int pid = _int(a[2])
+                    if gen == gGen and pid > 0 {
+                        tPid = pid
+                        tX = _int(a[3])
+                        tY = _int(a[4])
+                        tW = _int(a[5])
+                        tH = _int(a[6])
+                        haveTarget = true
+                        // 换进程 ⇒ 旧窗口句柄作废，重新找/嵌入
+                        if pid != wPid {
+                            wPid = pid
+                            wHwnd = null
+                            wEmbedded = false
+                            wShowLogged = false
+                            wBackoff = 0
+                            wLastX = -99999
+                            wLastY = -99999
+                            wLastW = -1
+                            wLastH = -1
+                        }
+                    }
+                }
+            }
+            if cmdCh is Channel => cch2 { m = cch2.try_receive() } else { m = null }
+        }
+        // ② 没目标：阻塞等第一个命令，然后回到循环顶处理
+        if not haveTarget {
+            var m2 = null
+            if cmdCh is Channel => cch3 { m2 = cch3.receive() }
+            if m2 is Array => a2 {
+                string op2 = _str(a2[0])
+                if op2 == "stop" { return 0 }
+                if op2 == "layout" {
+                    int gen2 = _int(a2[1])
+                    int pid2 = _int(a2[2])
+                    if gen2 == gGen and pid2 > 0 {
+                        tPid = pid2
+                        tX = _int(a2[3])
+                        tY = _int(a2[4])
+                        tW = _int(a2[5])
+                        tH = _int(a2[6])
+                        haveTarget = true
+                        if pid2 != wPid {
+                            wPid = pid2
+                            wHwnd = null
+                            wEmbedded = false
+                            wShowLogged = false
+                            wBackoff = 0
+                            wLastX = -99999
+                            wLastY = -99999
+                            wLastW = -1
+                            wLastH = -1
+                        }
+                    }
+                }
+            }
+            continue
+        }
+        // ③ 有目标：尝试嵌入/摆位（ffplay 窗口可能还没创建，找不到就稍后重试）
+        if wDetached { threads.sleep(30); continue }   // ★ 暂停摘除态：不碰 ffplay 窗口，等 resume 命令
+        if tW < 80 or tH < 45 { threads.sleep(30); continue }
+        if wMain == null { wMain = main_hwnd() }
+        if wMain == null { threads.sleep(30); continue }
+        user32 u = ffi.load("user32.dll")
+        if wHwnd == null or u.IsWindow(wHwnd) == 0 {
+            wHwnd = find_mv_hwnd(tPid)
+            wEmbedded = false
+            if wHwnd == null { threads.sleep(30); continue }   // ★ 窗口还没创建，稍后再试
+        }
+        if not wEmbedded {
+            if wBackoff > 0 { wBackoff = wBackoff - 1; threads.sleep(30); continue }
+            if not _responsive(wHwnd, 30) { wBackoff = 6; continue }
+            int style = u.GetWindowLongPtrW(wHwnd, GWL_STYLE)
+            int clear = WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU | WS_BORDER | WS_POPUP | WS_TABSTOP
+            int ns = (style & ~clear) | WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN | 0x08000000
+            int _ls = u.SetWindowLongPtrW(wHwnd, GWL_STYLE, ns)
+            Ptr[u8] sp = u.SetParent(wHwnd, wMain)
+            Ptr[u8] par = u.GetParent(wHwnd)
+            bool same = false
+            if ffi.ptr_to_int(par) == ffi.ptr_to_int(wMain) and ffi.ptr_to_int(sp) != 0 { same = true }
+            if not same {
+                if not wShowLogged {
+                    wShowLogged = true
+                    kernel32 kk = ffi.load("kernel32.dll")
+                    int le2 = kk.GetLastError()
+                    print("[mv-embed] SetParent 失败 code=" + _str(le2) + "，稍后重试\n")
+                }
+                wBackoff = 4
+                continue
+            }
+            wEmbedded = true
+            u.SetWindowPos(wHwnd, null, tX, tY, tW, tH, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW | 0x4000)
+            u.ShowWindowAsync(wHwnd, 5)
+            _refocus_main(wMain, wHwnd)
+            wShowLogged = true
+            wBackoff = 0
+            wLastX = tX
+            wLastY = tY
+            wLastW = tW
+            wLastH = tH
+            print("[mv-embed] 已嵌入主窗口 rect=" + _str(tX) + "," + _str(tY) + "," + _str(tW) + "," + _str(tH) + "\n")
+            if backCh is Channel => bc { bc.send("attached") }
+            continue
+        }
+        // 已嵌入：矩形变了才摆位
+        if tX != wLastX or tY != wLastY or tW != wLastW or tH != wLastH {
+            u.SetWindowPos(wHwnd, null, tX, tY, tW, tH, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW | 0x4000)
+            wLastX = tX
+            wLastY = tY
+            wLastW = tW
+            wLastH = tH
+        }
+        threads.sleep(30)
+    }
+    return 0
+}
+
+// ★ 2026-12-30 P0-1：回收已退出的旧 worker（由 mv_flow.pollMvTick 每 120ms 调一次；只 join 已停的，不阻塞 UI）
+export func reap() {
+    if gWinOrphans.len() == 0 { return }
+    Array[Thread] keep = []
+    for gWinOrphans to t {
+        if t is Thread {
+            if t.state() == "running" {
+                keep.add(t)
+            } else {
+                try { t.join() } catch e { util.ignore(e, "win worker join") }
+            }
+        }
+    }
+    gWinOrphans = keep
+}
+
+// ★ 2026-12-30 P0-1：UI 侧轮询"已嵌入"回传（mv_flow.syncMvWindow 33ms 调用），
+//   用于 mvRestartAt 后"嵌入就位再挂起"的 pausePending 语义。
+// ★ 2026-12-30 暂停止血：back 通道同时承载 "attached"（嵌入完成）与 "detached"（已摘除父子），
+//   统一在这里排空，避免 set_paused 的等待循环把另一类消息丢掉。
+func _drain_back() {
+    if gWinBack is Channel => bc {
+        var m = bc.try_receive()
+        while m != null {
+            if _str(m) == "attached" { gAttachedFlag = true }
+            if _str(m) == "detached" { gDetachedFlag = true }
+            m = bc.try_receive()
+        }
+    }
+}
+
+export func drain_attached(): bool {
+    _drain_back()
+    bool r = gAttachedFlag
+    gAttachedFlag = false
+    return r
+}
+
+// ★ 2026-12-30 暂停止血：等待 worker 完成"摘除父子"（最多 waitMs 毫秒），供 set_paused 在挂起进程前调用。
+//   返回 true 表示已摘除（可安全挂起）；false 表示超时（worker 卡住或窗口未嵌入），调用方按兜底处理。
+func _wait_detached(int waitMs): bool {
+    int waited = 0
+    while waited < waitMs {
+        _drain_back()
+        if gDetachedFlag { gDetachedFlag = false; return true }
+        threads.sleep(10)
+        waited = waited + 10
+    }
+    _drain_back()
+    bool r = gDetachedFlag
+    gDetachedFlag = false
+    return r
+}
+
+// 嵌入后把前台焦点从 ffplay（或本进程其它窗口）轻量还给主窗口
+// ★ 2026-12-30：mvHwnd 由调用方传入（worker 传自己的局部 wHwnd），不再读全局 gHwnd，避免跨线程读共享句柄
+func _refocus_main(Ptr[u8] main, Ptr[u8] mvHwnd) {
+    if main == null { return }
+    user32 u = ffi.load("user32.dll")
+    Ptr[u8] fg = u.GetForegroundWindow()
+    if fg == null { u.SetForegroundWindow(main); return }
+    if ffi.ptr_to_int(fg) == ffi.ptr_to_int(main) { return }
+    bool ours = false
+    if u.IsWindow(fg) == 0 or u.IsWindowVisible(fg) == 0 { ours = true }
+    if not ours and mvHwnd != null and ffi.ptr_to_int(fg) == ffi.ptr_to_int(mvHwnd) { ours = true }
+    if not ours and gPidBuf != null {
+        ffi.write_int(gPidBuf, 0, 0)
+        u.GetWindowThreadProcessId(fg, gPidBuf)
+        int fpid = ffi.read_int(gPidBuf, 0)
+        kernel32 kk = ffi.load("kernel32.dll")
+        if fpid == kk.GetCurrentProcessId() { ours = true }
+    }
+    if not ours { return }
+    u.SetForegroundWindow(main)
+}
+
+// 结束 MV 进程并还原（可重复调用）
+export func stop() {
+    kernel32 k = ffi.load("kernel32.dll")
+    // ★ 2026-12-28：不再先 NtResumeProcess 再 TerminateProcess —— 暂停中的进程直接 TerminateProcess 即可；
+    //   实测跳转后暂停再退出时，先 Resume 可能卡住（退出清理停在 [diag] 之后）
+    gPaused = false
+    // ★ 2026-12-30 P0-1：先通知旧 worker 退出并 park（不 join，避免阻塞 UI），再换代让 in-flight 命令失效。
+    //   worker 若正阻塞在 SetParent 上，随后的 TerminateProcess 会杀掉 ffplay、令 SetParent 返回，worker 得以退出。
+    if gWinCh is Channel => ch { ch.send(["stop"]) }
+    if gWinThread is Thread => ot { gWinOrphans.add(ot) }
+    gWinThread = null
+    gWinCh = null
+    gWinBack = null
+    gAttachedFlag = false
+    gGen = gGen + 1
+    if gProc != null {
+        k.TerminateProcess(gProc, 0)
+        k.CloseHandle(gProc)
+        gProc = null
+    }
+    if gPid > 0 {
+        print("[mv-embed] 已结束 MV 进程 pid=" + _str(gPid) + "\n")
+    }
+    gPid = 0
+    gPaused = false
+    gLastX = -99999
+    gLastY = -99999
+    gLastW = -1
+    gLastH = -1
+}

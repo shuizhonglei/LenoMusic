@@ -1,0 +1,89 @@
+// mv_download.leno — MV 下载（后台线程里调用；直接落盘到 downloads ✓）
+import files
+import "./common_util.leno" as util   // ★ 2026-12-28：异常处理统一入口
+import dirs
+import strings
+import "WebNet" as net
+import "./mv_core.leno" as mvc
+
+func referer_for(string src): string {
+    if strings.has(src, "哔哩") or strings.has(src, "bilibili") { return "https://www.bilibili.com/" }
+    if strings.has(src, "酷狗") or strings.has(src, "kugou") { return "http://m.kugou.com/" }
+    if strings.has(src, "网易") { return "https://music.163.com/" }
+    return ""
+}
+
+func safe_part(string s): string {
+    string t = s.replace("/", "_").replace("\\", "_").replace(":", "_")
+    t = t.replace("*", "_").replace("?", "_").replace("\"", "_")
+    t = t.replace("<", "_").replace(">", "_").replace("|", "_")
+    t = strings.trim(t)
+    if t.len() > 60 { t = t.take(0, 60) }
+    return t
+}
+
+func ext_for(string url): string {
+    string low = url.to_lower()
+    int q = low.byte_find("?")
+    string p = low
+    if q >= 0 { p = low.byte_slice(0, q - 1) }
+    if strings.has(p, ".mkv") { return ".mkv" }
+    if strings.has(p, ".webm") { return ".webm" }
+    if strings.has(p, ".flv") { return ".flv" }
+    if strings.has(p, ".mov") { return ".mov" }
+    return ".mp4"
+}
+
+// 目标文件名：<歌名> - <歌手> MV.mp4（重名自动加 (2)(3)…）
+export func target_path(string dir, string title, string artist, string url): string {
+    string base = title
+    if artist != "" and not strings.has(title, artist) { base = title + " - " + artist }
+    base = safe_part(base) + " MV"
+    string ext = ext_for(url)
+    string p = dirs.join(dir, base + ext)
+    int n = 2
+    while files.exists(p) and n < 50 {
+        p = dirs.join(dir, base + " (" + _str(n) + ")" + ext)
+        n = n + 1
+    }
+    return p
+}
+
+// 下载 MV 到 path；返回写入字节数（失败返回 -1）
+export func download(string url, string src, string path): int {
+    if not url.starts_with("http") { return -1 }
+    try { dirs.mkdir_p(dirs.dirname(path)) } catch e { return -1 }
+    net.HttpClient c = net.createClient()
+    defer c.close()
+    c.setUserAgent(mvc.useragent())
+    c.setTimeout(20000)
+    c.setFollowRedirect(true, 10)
+    string ref = referer_for(src)
+    if ref != "" { c.addHeaders(["Referer: " + ref]) }
+    int n = -1
+    try {
+        n = c.downloadResume(url, path)
+    } catch e {
+        n = -1
+    }
+    if n >= 4000 { return n }
+    // 续传失败时再试一次最简下载（有些 CDN 不支持 HEAD/Range）
+    net.HttpClient c2 = net.createClient()
+    defer c2.close()
+    c2.setUserAgent(mvc.useragent())
+    c2.setTimeout(30000)
+    if ref != "" { c2.addHeaders(["Referer: " + ref]) }
+    try {
+        var resp = c2.get(url)
+        if resp.ok() {
+            string raw = resp.rawBody()
+            if raw.byte_len() >= 4000 {
+                files.write(path, raw)
+                return raw.byte_len()
+            }
+        }
+    } catch e {
+        util.ignore(e, "mv download fallback failed")
+    }
+    return -1
+}

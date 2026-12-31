@@ -1,0 +1,586 @@
+// fs_bg.leno — 全屏歌词的背景图（歌手图 → 专辑封面 → 合适歌曲意境的图片兜底）
+//
+// 取图顺序（2026-12-26 用户要求）：
+//   ① 歌手图：网易云音乐「歌手搜索」→ 按歌手名精确匹配 → picUrl
+//   ② 专辑封面：网易云「云搜索」歌曲 → 匹配歌名+歌手 → al.picUrl
+//   ③ 没有歌手/专辑图 ⇒ 必应图片搜索「<歌名> <歌手> 歌曲 意境 壁纸」→ 抓前几张真实图片直链
+//   ④ 仍失败 ⇒ picsum 按歌名种子取一张稳定的风景图（总比纯黑好 ✓）
+// 下载到缓存目录（%APPDATA%\LenoMusicDl\bgcache\fbg_*.img），同歌第二次秒开 ✓
+// 纯解析函数全部导出，离线金标见 test/test_fs_bg.leno ✓
+import jsons
+import strings
+import files
+import dirs
+import "WebNet" as net
+import "./common_util.leno" as util   // ★ 2026-12-28：httpGet 单一实现
+use net.(HttpClient, Response)
+
+const UA = util.UA
+
+func norm(string s): string {
+    return s.to_lower().replace(" ", "").replace("　", "")
+}
+
+func contains_either(string a, string b): bool {
+    string na = norm(a)
+    string nb = norm(b)
+    if nb == "" { return false }
+    return strings.has(na, nb) or strings.has(nb, na)
+}
+
+func split_kw(string kw): Array[string] {
+    string title = strings.trim(kw)
+    string artist = ""
+    Array[string] parts = strings.split(kw, " - ")
+    if parts.len() >= 2 {
+        title = strings.trim(parts[0])
+        artist = strings.trim(parts[1])
+    }
+    return [title, artist]
+}
+
+// ==================== ① 网易云歌手图 ====================
+export func artist_url(string artist): string {
+    return "https://music.163.com/api/search/get/web" + net.buildQuery({
+        "s": artist, "type": "100", "limit": "5", "offset": "0"
+    })
+}
+
+// 在歌手搜索结果里按名字匹配（优先完全相等，其次包含）→ picUrl
+export func parse_ne_artist(string body, string want): string {
+    if want == "" { return "" }
+    var root = jsons.decode(body) as Dict[string, any]
+    if root == null { return "" }
+    var result = root["result"] as Dict[string, any]
+    if result == null { return "" }
+    var arr = result["artists"]
+    string best = ""
+    int bs = 0
+    if arr is Array {
+        int i = 0
+        while i < arr.len() {
+            var m = arr[i] as Dict[string, any]
+            i = i + 1
+            if m == null { continue }
+            string nm = jsons.get_str(m, "name", "")
+            if nm == "" { continue }
+            int sc = 0
+            if norm(nm) == norm(want) { sc = 20 }
+            eif contains_either(nm, want) { sc = 10 }
+            if sc > bs {
+                string pic = jsons.get_str(m, "picUrl", "")
+                if pic != "" {
+                    bs = sc
+                    best = pic
+                }
+            }
+        }
+    }
+    if bs >= 10 { return best }
+    return ""
+}
+
+// ==================== ② 网易云专辑封面 ====================
+export func song_url(string kw): string {
+    return "https://music.163.com/api/cloudsearch/pc" + net.buildQuery({
+        "csrf_token": "", "s": kw, "type": "1", "offset": "0", "limit": "5"
+    })
+}
+
+export func parse_ne_cover(string body, string wantTitle, string wantArtist): string {
+    var root = jsons.decode(body) as Dict[string, any]
+    if root == null { return "" }
+    var result = root["result"] as Dict[string, any]
+    if result == null { return "" }
+    var arr = result["songs"]
+    string best = ""
+    int bs = 0
+    if arr is Array {
+        int i = 0
+        while i < arr.len() {
+            var m = arr[i] as Dict[string, any]
+            i = i + 1
+            if m == null { continue }
+            string nm = jsons.get_str(m, "name", "")
+            string ar = ""
+            var ars = m["ar"]
+            if ars is Array and ars.len() > 0 {
+                var a0 = ars[0] as Dict[string, any]
+                if a0 != null { ar = jsons.get_str(a0, "name", "") }
+            }
+            string cover = ""
+            var al = m["al"] as Dict[string, any]
+            if al != null { cover = jsons.get_str(al, "picUrl", "") }
+            if cover == "" or nm == "" { continue }
+            int sc = 0
+            if wantTitle != "" and contains_either(nm, wantTitle) { sc = sc + 10 }
+            if wantArtist != "" {
+                if contains_either(ar, wantArtist) { sc = sc + 10 }
+                else { sc = sc - 5 }
+            }
+            if sc > bs {
+                bs = sc
+                best = cover
+            }
+        }
+    }
+    if wantArtist != "" {
+        if bs >= 15 { return best }
+    } else {
+        if bs >= 10 { return best }
+    }
+    return ""
+}
+
+// ==================== ③ 必应图片搜索兜底 ====================
+export func bing_url(string kw): string {
+    return "https://www.bing.com/images/search" + net.buildQuery({
+        "q": kw, "form": "HDRSC2", "first": "1", "qft": "+filterui:imagesize-wallpaper"
+    })
+}
+
+// 大图档（>=1024 宽）；壁纸档没结果时再退一档找大图
+export func bing_url_large(string kw): string {
+    return "https://www.bing.com/images/search" + net.buildQuery({
+        "q": kw, "form": "HDRSC2", "first": "1", "qft": "+filterui:imagesize-large"
+    })
+}
+
+// ★ 2026-12-26：轮播专用 —— 只取「照片」类壁纸（photo-photo），避开带大字/水印/海报图 ✓
+export func bing_photo_url(string kw): string {
+    return "https://www.bing.com/images/search" + net.buildQuery({
+        "q": kw, "form": "HDRSC2", "first": "1", "qft": "+filterui:imagesize-wallpaper+filterui:photo-photo"
+    })
+}
+
+// 过滤掉明显的“4K ULTRA HD”海报 / 素材模板 / 带 logo 的图（按 URL 与标题粗筛 ✓）
+func bad_bg_url(string u): bool {
+    string low = u.to_lower()
+    return strings.has(low, "ultra") or strings.has(low, "4k") or strings.has(low, "uhd")
+        or strings.has(low, "hdslb.com") or strings.has(low, "bilibili")
+        or strings.has(low, "588ku") or strings.has(low, "699pic") or strings.has(low, "ibaotu")
+        or strings.has(low, "pngtree") or strings.has(low, "vecteezy") or strings.has(low, "shutterstock")
+        or strings.has(low, "dreamstime") or strings.has(low, "istockphoto") or strings.has(low, "alamy")
+}
+
+func bad_bg_title(string t): bool {
+    if t == "" { return false }
+    string low = t.to_lower()
+    return strings.has(low, "4k") or strings.has(low, "8k") or strings.has(low, "2160p")
+        or strings.has(low, "ultra") or strings.has(low, "uhd") or strings.has(low, "logo")
+        or strings.has(low, "海报") or strings.has(low, "模板") or strings.has(low, "素材")
+        or strings.has(low, "头像") or strings.has(low, "水印") or strings.has(low, "psd")
+        or strings.has(low, "pngtree") or strings.has(low, "修复版") or strings.has(low, "无水印视频")
+}
+
+// 从 Bing 图片搜索 HTML 里抓 murl 直链（真实图片 URL；最多取 limit 张）
+export func parse_bing_images(string html, int limit): Array[string] {
+    Array[string] out = []
+    string key = "murl&quot;:&quot;"
+    int from = 0
+    int klen = key.byte_len()
+    while out.len() < limit {
+        int p0 = strings.byte_find(html, key, from)
+        if p0 < 0 { break }
+        int st = p0 + klen
+        int p1 = strings.byte_find(html, "&quot;", st)
+        if p1 < 0 { break }
+        from = p1 + 6
+        if p1 <= st { continue }
+        string u = strings.byte_slice(html, st, p1 - 1)
+        u = u.replace("&amp;", "&").replace("\\/", "/")
+        if not u.starts_with("http") { continue }
+        if bad_bg_url(u) { continue }
+        // 同一张结果里紧随其后的标题（"t":"..."）：用于排除 4K 海报/素材图
+        string ttl = ""
+        int tp = strings.byte_find(html, "&quot;t&quot;:&quot;", from)
+        if tp >= 0 and tp - from < 900 {
+            int ts = tp + 20
+            int te = strings.byte_find(html, "&quot;", ts)
+            if te > ts { ttl = strings.byte_slice(html, ts, te - 1) }
+        }
+        if bad_bg_title(ttl) { continue }
+        out.add(u)
+    }
+    return out
+}
+
+// ==================== 下载 + 流程 ====================
+// ==================== 高清校验（2026-12-26 用户要求背景图必须高清）====================
+// 读取图片文件头解析真实分辨率：JPEG（SOF 段）/ PNG（IHDR）
+func be16(string s, int o): int {
+    int a = s.byte(o)
+    int b = s.byte(o + 1)
+    return a * 256 + b
+}
+
+func be32(string s, int o): int {
+    return s.byte(o) * 16777216 + s.byte(o + 1) * 65536 + s.byte(o + 2) * 256 + s.byte(o + 3)
+}
+
+export func image_dims_file(string path): [int, int] {
+    if not files.exists(path) { return 0, 0 }
+    string s = ""
+    try { s = files.read(path) } catch e { return 0, 0 }
+    int n = s.byte_len()
+    if n < 32 { return 0, 0 }
+    // PNG
+    if s.byte(0) == 137 and s.byte(1) == 80 and s.byte(2) == 78 and s.byte(3) == 71 {
+        int w = be32(s, 16)
+        int h = be32(s, 20)
+        return w, h
+    }
+    // JPEG
+    if s.byte(0) == 255 and s.byte(1) == 216 {
+        int i = 2
+        while i + 9 < n {
+            if s.byte(i) != 255 { i = i + 1; continue }
+            int mk = s.byte(i + 1)
+            if mk == 255 { i = i + 1; continue }
+            if mk == 216 or mk == 217 or mk == 1 or (mk >= 208 and mk <= 215) { i = i + 2; continue }
+            int seg = be16(s, i + 2)
+            bool sof = (mk >= 192 and mk <= 195) or (mk >= 197 and mk <= 199)
+                or (mk >= 201 and mk <= 203) or (mk >= 205 and mk <= 207)
+            if sof {
+                int h = be16(s, i + 5)
+                int w = be16(s, i + 7)
+                return w, h
+            }
+            if mk == 218 or mk == 217 { break }
+            if seg < 2 { break }
+            i = i + 2 + seg
+        }
+    }
+    return 0, 0
+}
+
+// 高清门槛：短边 >= 900（1920×1080 / 1080×1080 过；1044×848 低清图不过 ✓）
+export func is_hd(int w, int h): bool {
+    if w < 900 or h < 900 { return false }
+    return true
+}
+
+// 网易云图片接口支持 ?param=宽y高 取大图；不是网易云域名则原样返回
+func nee_big(string u): string {
+    if not strings.has(u, "music.126.net") { return u }
+    if strings.has(u, "param=") { return u }
+    if strings.has(u, "?") { return u + "&param=1920y1080" }
+    return u + "?param=1920y1080"
+}
+
+// 下载并校验高清；不达标删掉返回 false
+func download_hd(string url, string path): bool {
+    if not download_to(url, path) {
+        if files.exists(path) { files.delete(path) }
+        return false
+    }
+    var[int, int](w, h) = image_dims_file(path)
+    bool ok = is_hd(w, h)
+    if not ok {
+        if files.exists(path) { files.delete(path) }
+    }
+    return ok
+}
+
+// 轮播背景专用：必须高清 + 横图（手机竖图铺满 16:9 会被裁成大头照 ✗）
+func download_bg_hd(string url, string path): bool {
+    if not download_to(url, path) {
+        if files.exists(path) { files.delete(path) }
+        return false
+    }
+    var[int, int](w, h) = image_dims_file(path)
+    bool ok = is_hd(w, h) and w >= 1200 and h >= 700 and w > h
+    if not ok {
+        if files.exists(path) { files.delete(path) }
+    }
+    return ok
+}
+
+func download_to(string url, string path): bool {
+    if not url.starts_with("http") { return false }
+    HttpClient c = net.createClient()
+    defer c.close()
+    c.setUserAgent(UA)
+    c.setTimeout(18000)
+    try {
+        Response resp = c.get(url)
+        if not resp.ok() { return false }
+        string ct = resp.contentType.to_lower()
+        if ct != "" and not ct.starts_with("image/") { return false }
+        if strings.has(ct, "webp") or strings.has(ct, "gif") or strings.has(ct, "svg") { return false }
+        string raw = resp.rawBody()
+        if raw.byte_len() < 8000 { return false }
+        files.write(path, raw)
+        return true
+    } catch e {
+        return false
+    }
+}
+
+func safe_part(string s): string {
+    string t = s.replace("/", "_").replace("\\", "_").replace(":", "_")
+    t = t.replace("*", "_").replace("?", "_").replace("\"", "_")
+    t = t.replace("<", "_").replace(">", "_").replace("|", "_").replace(" ", "_")
+    if t.len() > 42 { t = t.take(0, 42) }
+    return t
+}
+
+export func cache_path(string dir, string key): string {
+    Array[string] ka = split_kw(key)
+    string nm = "fbg_hd_" + safe_part(ka[0]) + "_" + safe_part(ka[1]) + ".img"
+    return dirs.join(dir, nm)
+}
+
+// 背景图缓存目录：%APPDATA%\LenoMusicDl\bgcache（可用 LENOMUSIC_DATA_DIR 覆盖，测试用）
+export func cache_dir(): string {
+    string ov = _env_or("LENOMUSIC_DATA_DIR", "")
+    if ov != "" { return dirs.join(ov, "bgcache") }
+    string base = _env_or("APPDATA", _tmpdir())
+    return dirs.join(dirs.join(base, "LenoMusicDl"), "bgcache")
+}
+
+// ★ 2026-12-28：背景图缓存上限。旧逻辑只写不删：每首歌最多 20 张 1920×1080 落 bgcache，
+//   全仓没有清理代码，长期使用会无限膨胀（每首约 4~20MB）。
+//   现在超过 CACHE_MAX_FILES 时按 mtime 从旧到新删，直到回到上限内（约 400 张，约 100~300MB 封顶）。
+export const int CACHE_MAX_FILES = 400
+
+export func prune_cache(string dir, int maxfiles): int {
+    if maxfiles < 1 or not dirs.exists(dir) { return 0 }
+    Array[string] names = []
+    var ls = dirs.listdir(dir)
+    for ls to nm {
+        string s = _str(nm)
+        if s.ends_with(".img") { names.add(s) }
+    }
+    int removed = 0
+    while names.len() > maxfiles {
+        int oldest = 0
+        int omt = -1
+        int i = 0
+        while i < names.len() {
+            int mt = 0
+            try { mt = dirs.stat(dirs.join(dir, names[i])).mtime } catch e { mt = 0 }
+            if i == 0 or mt < omt { omt = mt; oldest = i }
+            i = i + 1
+        }
+        try { files.delete(dirs.join(dir, names[oldest])) } catch e { util.ignore(e, "prune delete failed") }
+        Array[string] keep = []
+        int j = 0
+        while j < names.len() {
+            if j != oldest { keep.add(names[j]) }
+            j = j + 1
+        }
+        names = keep
+        removed = removed + 1
+    }
+    return removed
+}
+
+// 主入口（可在子线程跑 ✓）：返回本地图片路径；失败返回 ""
+export func fetch_for(string key, string dir): string {
+    if key == "" { return "" }
+    string path = cache_path(dir, key)
+    try {
+        if files.exists(path) and dirs.stat(path).size > 8000 {
+            var[int, int](d0w, d0h) = image_dims_file(path)
+            if is_hd(d0w, d0h) { return path }
+            files.delete(path)
+        }
+    } catch e {
+        util.ignore(e, "cached image unusable")
+    }
+    try { dirs.mkdir_p(dir) } catch e { return "" }
+    Array[string] ka = split_kw(key)
+    string title = ka[0]
+    string artist = ka[1]
+    if title == "" { return "" }
+
+    // ① 歌手图（向网易云要大图 1920×1080；实际分辨率不达标 ⇒ 跳过换下一个源）
+    if artist != "" {
+        string body = util.httpGet(artist_url(artist), "https://music.163.com/")
+        string pic = parse_ne_artist(body, artist)
+        if pic != "" and download_hd(nee_big(pic), path) { return path }
+    }
+    // ② 专辑封面（同样要大图 + 校验高清；640 小图会落到 ③）
+    string skw = title
+    if artist != "" { skw = title + " " + artist }
+    string sbody = util.httpGet(song_url(skw), "https://music.163.com/")
+    string cover = parse_ne_cover(sbody, title, artist)
+    if cover != "" and download_hd(nee_big(cover), path) { return path }
+
+    // ③ 必应高清壁纸：壁纸档 → 大图档（按尺寸筛选，下载后再验真实分辨率）
+    string q = skw + " 高清 壁纸"
+    if artist != "" { q = artist + " " + title + " 高清 壁纸" }
+    Array[string] bingUrls = [bing_url(q), bing_url_large(q)]
+    for bingUrls to bu {
+        string html = util.httpGet(bu, "https://www.bing.com/images/search")
+        Array[string] urls = parse_bing_images(html, 24)
+        int tried = 0
+        for urls to u {
+            if tried >= 6 { break }
+            string low = u.to_lower()
+            bool okExt = strings.has(low, ".jpg") or strings.has(low, ".jpeg")
+                or strings.has(low, ".png") or strings.has(low, ".jfif")
+                or strings.has(low, "bcebos.com")
+            if not okExt { continue }
+            tried = tried + 1
+            if download_hd(u, path) { return path }
+        }
+    }
+    // ④ 最后兜底：picsum 按歌名种子取 1920×1080 稳定风景图
+    string seed = net.urlEncode(title)
+    if download_to("https://picsum.photos/seed/" + seed + "/1920/1080", path) {
+        var[int, int](dpw, dph) = image_dims_file(path)
+        if is_hd(dpw, dph) { return path }
+    }
+    if files.exists(path) { files.delete(path) }
+    return ""
+}
+
+// ==================== ★ 2026-12-26：全屏背景轮播（最多 20 张，每 5 秒换一张）====================
+//   第一张沿用上面的「歌手图 → 专辑封面 → 必应 → picsum」；
+//   后续图从必应高清壁纸再抓一批，不够用 picsum 不同种子补足；每下好一张就立刻发给 UI（不干等全部 ✓）。
+var gJobToken = 0
+
+export func new_job(): int {
+    gJobToken = gJobToken + 1
+    return gJobToken
+}
+
+func job_ok(int tok): bool {
+    return tok == gJobToken
+}
+
+export func cache_ok(string path): bool {
+    try {
+        if files.exists(path) and dirs.stat(path).size > 8000 {
+            var[int, int](cw, chh) = image_dims_file(path)
+            if is_hd(cw, chh) { return true }
+        }
+    } catch e {
+        string _ce = "cache check"
+    }
+    return false
+}
+
+export func slide_cache_path(string dir, string key, int idx): string {
+    Array[string] ka = split_kw(key)
+    string nm = "fbg_hd_" + safe_part(ka[0]) + "_" + safe_part(ka[1]) + "_s" + _str(idx) + ".img"
+    return dirs.join(dir, nm)
+}
+
+func send_bg(any ch, string s) {
+    if ch is Channel => c { c.send(s) }
+}
+
+func seen_url(Array[string] arr, string u): bool {
+    for arr to x {
+        if x == u { return true }
+    }
+    return false
+}
+
+// 后台线程入口（可由 player_bar 的 fs_bg_worker 调）：每下好一张就 send 本地路径；结束由调用方 send "__done__" ✓
+export func fetch_batch_stream(string key, string dir, int maxN, any ch, int tok): int {
+    if key == "" or maxN <= 0 { return 0 }
+    try { dirs.mkdir_p(dir) } catch e { return 0 }
+    // ★ 2026-12-28：每轮取图前先按上限清理旧缓存（只写不删会让 bgcache 无限膨胀）
+    try { prune_cache(dir, CACHE_MAX_FILES) } catch e { util.ignore(e, "prune skipped") }
+    Array[string] got = []
+    // 1) 先扫已有缓存（第一张 + 轮播槽 1..maxN-1）—— 有缓存就秒发 ✓
+    string p0 = cache_path(dir, key)
+    if cache_ok(p0) {
+        got.add(p0)
+        send_bg(ch, p0)
+    }
+    int si = 1
+    while si < maxN {
+        string sp = slide_cache_path(dir, key, si)
+        if cache_ok(sp) {
+            got.add(sp)
+            send_bg(ch, sp)
+        }
+        si = si + 1
+    }
+    if got.len() >= maxN or not job_ok(tok) { return got.len() }
+
+    // 2) 第一张不存在 ⇒ 走原来的单图流程（歌手图 → 专辑封面 → 必应 → picsum）
+    if not cache_ok(p0) {
+        string pth0 = fetch_for(key, dir)
+        if pth0 != "" and pth0 == p0 and cache_ok(p0) {
+            got.add(p0)
+            send_bg(ch, p0)
+        }
+    }
+    if got.len() >= maxN or not job_ok(tok) { return got.len() }
+
+    Array[string] ka = split_kw(key)
+    string title = ka[0]
+    string artist = ka[1]
+    string skw = title
+    if artist != "" { skw = title + " " + artist }
+    // 3) 必应高清壁纸再抓一批直链（只取照片类，优先歌手写真/演唱会，减少 4K 海报/文字图 ✓）
+    Array[string] queries = []
+    if artist != "" {
+        queries.add(artist + " 高清 壁纸")
+        queries.add(artist + " 演唱会 高清")
+        queries.add(artist + " 写真")
+    } else {
+        queries.add(skw + " 高清 壁纸")
+        queries.add(skw + " 唯美 意境")
+    }
+    Array[string] urls = []
+    Array[string] bingUrls = []
+    for queries to qq { bingUrls.add(bing_photo_url(qq)) }
+    for bingUrls to bu {
+        if not job_ok(tok) { break }
+        string html = util.httpGet(bu, "https://www.bing.com/images/search")
+        Array[string] found = parse_bing_images(html, 36)
+        for found to u {
+            if urls.len() >= 48 { break }
+            string low = u.to_lower()
+            bool okExt = strings.has(low, ".jpg") or strings.has(low, ".jpeg")
+                or strings.has(low, ".png") or strings.has(low, ".jfif")
+                or strings.has(low, "bcebos.com")
+            if okExt and not seen_url(urls, u) { urls.add(u) }
+        }
+        if urls.len() >= 36 { break }
+    }
+    int wi = 1
+    int tried = 0
+    for urls to u {
+        if got.len() >= maxN or not job_ok(tok) or tried >= 36 { break }
+        while wi < maxN and cache_ok(slide_cache_path(dir, key, wi)) { wi = wi + 1 }
+        if wi >= maxN { break }
+        string dest = slide_cache_path(dir, key, wi)
+        tried = tried + 1
+        if download_bg_hd(u, dest) {
+            got.add(dest)
+            send_bg(ch, dest)
+            wi = wi + 1
+        } else {
+            try { if files.exists(dest) { files.delete(dest) } } catch e { string _d1 = "cleanup slide" }
+        }
+    }
+    // 4) 不够 20 张 ⇒ picsum 不同种子补足（连续失败 3 次就放弃，避免断网空转 ✓）
+    int pn = 1
+    int fails = 0
+    while got.len() < maxN and job_ok(tok) and fails < 3 {
+        while wi < maxN and cache_ok(slide_cache_path(dir, key, wi)) { wi = wi + 1 }
+        if wi >= maxN { break }
+        string dest2 = slide_cache_path(dir, key, wi)
+        string seed = net.urlEncode(title) + "_" + _str(pn)
+        string purl = "https://picsum.photos/seed/" + seed + "/1920/1080"
+        pn = pn + 1
+        if download_bg_hd(purl, dest2) {
+            got.add(dest2)
+            send_bg(ch, dest2)
+            wi = wi + 1
+            fails = 0
+        } else {
+            try { if files.exists(dest2) { files.delete(dest2) } } catch e { string _d2 = "cleanup picsum" }
+            fails = fails + 1
+        }
+    }
+    return got.len()
+}

@@ -1,0 +1,99 @@
+// test_flow_state.leno — v30 模块拆分后的纯逻辑与状态单例离线单测（不联网、不开窗）
+// 跑：leno.exe test\test_flow_state.leno
+import "../fs_bg_flow.leno" as fsbg
+import "../preload_flow.leno" as pref
+import "../mv_flow.leno" as mvf
+import "../mv_cache.leno" as mvcache
+import "../debug_hooks.leno" as dbgh
+
+int passed = 0
+int failed = 0
+
+func check(string name, bool ok) {
+    if ok {
+        passed = passed + 1
+        print("  PASS  " + name)
+    } else {
+        failed = failed + 1
+        print("  FAIL  " + name)
+    }
+}
+
+func near(float got, float want): bool {
+    float d = got - want
+    if d < 0.0 { d = 0.0 - d }
+    return d < 0.01
+}
+
+func make_entry(string key, bool found, string url, int ts): mvcache.MvCacheEntry {
+    mvcache.MvCacheEntry e = new mvcache.MvCacheEntry()
+    e.key = key
+    e.found = found
+    e.url = url
+    e.ts = ts
+    return e
+}
+
+main() {
+    // ① 全屏窗口尺寸解析：0 用真实尺寸，>0 覆盖对应维度
+    var a = fsbg.resolve_window(1920, 1080, 0, 0)
+    check("resolve_window 真实尺寸", a.w == 1920 and a.h == 1080)
+    var b = fsbg.resolve_window(1920, 1080, 1440, 0)
+    check("resolve_window 仅覆盖宽", b.w == 1440 and b.h == 1080)
+    var c = fsbg.resolve_window(1920, 1080, 0, 900)
+    check("resolve_window 仅覆盖高", c.w == 1920 and c.h == 900)
+    var d = fsbg.resolve_window(1920, 1080, 1280, 720)
+    check("resolve_window 覆盖宽高", d.w == 1280 and d.h == 720)
+
+    // ② 全屏控制条/右上角按钮坐标
+    var pPrev = fsbg.point_for("prev", 1920, 1080)
+    check("point_for prev", near(pPrev.x, 872.0) and near(pPrev.y, 1044.0))
+    var pNext = fsbg.point_for("next", 1920, 1080)
+    check("point_for next", near(pNext.x, 1048.0) and near(pNext.y, 1044.0))
+    var pExit = fsbg.point_for("exit", 1920, 1080)
+    check("point_for exit", near(pExit.x, 1858.0) and near(pExit.y, 29.0))
+    var pMv = fsbg.point_for("mv", 1920, 1080)
+    check("point_for mv", near(pMv.x, 1858.0) and near(pMv.y, 67.0))
+    var pOther = fsbg.point_for("play", 1920, 1080)
+    check("point_for 其他=底栏中心", near(pOther.x, 960.0) and near(pOther.y, 1044.0))
+
+    // ③ FsBgController 单例：模块内状态同引用
+    var fs1 = fsbg.state()
+    fs1.wDbg = 1600
+    fs1.hDbg = 900
+    check("FsBg 单例同引用", fsbg.state().wDbg == 1600 and fsbg.state().hDbg == 900)
+    fs1.wDbg = 0
+    fs1.hDbg = 0
+
+    // ④ PreloadManager：缓存是否需预加载 + invalidate 标脏
+    int t0 = 1000000
+    var empty = make_entry("", false, "", 0)
+    check("needs_preload 空条目", pref.needs_preload(empty, t0))
+    var hit = make_entry("k1", true, "https://x/a.mp4", t0)
+    check("needs_preload 命中有效期内", not pref.needs_preload(hit, t0 + mvcache.HIT_TTL_MS))
+    check("needs_preload 命中刚过期", pref.needs_preload(hit, t0 + mvcache.HIT_TTL_MS + 1))
+    var miss = make_entry("k2", false, "", t0)
+    check("needs_preload 暂无MV有效期内", not pref.needs_preload(miss, t0 + mvcache.MISS_TTL_MS))
+    check("needs_preload 暂无MV刚过期", pref.needs_preload(miss, t0 + mvcache.MISS_TTL_MS + 1))
+    var staleHit = make_entry("k3", true, "", t0)
+    check("needs_preload 命中但无直链", pref.needs_preload(staleHit, t0))
+
+    var pm = pref.state()
+    pm.dirty = false
+    pm.checkTicks = 123
+    pref.invalidate()
+    check("Preload invalidate 标脏", pref.state().dirty and pref.state().checkTicks == 0)
+    pm.dirty = true
+    pm.checkTicks = 0
+
+    // ⑤ MvFlow / DebugHooks 默认状态
+    var mf = mvf.state()
+    check("MvFlow 单例默认空闲", mf.running == false and mf.playing == false and mf.paused == false)
+    check("MvFlow 换源默认空闲", mf.swRunning == false and mf.triedSrc.len() == 0)
+    check("MvFlow 单例同引用", mvf.state().selfKw == mf.selfKw)
+    var dh = dbgh.state()
+    check("DebugHooks 默认无截图", dh.shot == "" and dh.autoFrames == 0 and dh.exitTicks == 0)
+
+    print("\n==== " + _str(passed) + " passed, " + _str(failed) + " failed ====")
+    if failed > 0 { _exit(1) }
+}

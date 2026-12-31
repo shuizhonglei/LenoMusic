@@ -1,0 +1,23 @@
+// timeouts.leno — 后台任务超时与节拍常量单一来源（2026-12-28）
+//
+// 口径：主循环 / 定时器每拍 120ms（见 musicdl_gui.onTick、player.tick、player_bar.tick）
+// 原散落魔法数字集中在这里，附依据说明；调整时只需改一处 ✓
+export const TICK_MS = 120
+
+// MV 搜索：约 31s（最多 5 个音源各 15s 超时，给一次完整轮询留足余量）
+export const MV_SEARCH_TICKS = 260
+
+// MV 换源：约 38s（比首轮多一路备选源）
+export const MV_SOURCE_TICKS = 320
+
+// 收藏歌 MV 预加载：约 144s（一次只搜一首，队列里可能要等前几首）
+export const PRELOAD_TICKS = 1200
+
+// 全屏背景图取图：约 12 分钟（3 路图源 × 最多 20 张高清图，慢网容错）
+export const FS_BG_TICKS = 6000
+
+// 系统主题检测：每 8 拍约 1s（读注册表，不能每帧读）
+export const THEME_CHECK_TICKS = 8
+
+// 边下边播无声自愈：每 8 拍约 1s 按影子位置重开一次
+export const STREAM_REOPEN_TICKS = 8

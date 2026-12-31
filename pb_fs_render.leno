@@ -1,0 +1,1671 @@
+// pb_fs_render.leno — PlayerBar 全屏与歌词渲染（★ 2026-12-28：#23 大文件拆分）
+//
+// 分工：player_bar.leno 只放 PlayerBar 字段、私有回调 setter 与常量；本文件用 extend pbdef.PlayerBar 承载对应方法。
+// 调用方必须 import 所有用到的扩展模块（见 Leno进阶篇 §extend / §跨模块的四个要点）。
+
+import "./player_bar.leno" as pbdef
+import "./timeouts.leno" as tmo
+import "./common_util.leno" as util
+import dirs
+import files
+import maths
+import threads
+import times
+import SDL3
+import "WebNet" as net
+import "Sys" as Sys
+import "sdl_progress" as prgb
+import "./player.leno" as pl
+import "./fs_bg.leno" as fbg
+import "./ui_theme.leno" as ui
+use pl.Player
+use SDL3.(Event, Renderer, Label, Button, Slider, ProgressBar, Canvas, ListBox, AnchorBox, HBox, VBox, Scancode, Font, SDL_Rect, SystemCursor)
+import "./pb_core.leno" as pb_core
+import "./pb_playlist.leno" as pb_playlist
+import "./pb_fullscreen.leno" as pb_fullscreen
+
+extend pbdef.PlayerBar {
+
+    func tick_lrc(Player q) {
+        // ① 换歌 ⇒ 滚动/手动偏移都归零（整份歌词换了 ✓）
+        string cur = q.current_name()
+        if cur != lastLrcTrack {
+            lastLrcTrack = cur
+            lrcWheel = 0.0
+            lrcSmooth = 0.0
+            lrcFade = 0.0
+            lrcSlide = 0.0                      // ⑫ 换歌：整块从下方滑上来 ✓
+            lastLrcLine = -999
+        }
+        // ② 当前句 + 句内进度 ⇒ 平滑上滚（播放中每拍都在动 ⇒ 顺手催帧 ✓）
+        int li = q.lyric_index()
+        bool changed = (li != lastLrcLine)
+        if changed {
+            lastLrcLine = li
+            lrcFade = 0.0                       // 新句从 0 淡进来 ✓
+            lrcWheel = lrcWheel * 0.5           // 手动偏移慢慢归零（不永久偏着 ✓）
+        }
+        lrcSmooth = q.lyric_progress()
+        // ③ 折行窗口：换句 / 换歌 / 之前还是空的（歌词刚补读到 ✓）⇒ 重算一次（不是每帧 ✓）
+        if changed or lrcWinCur != li or lrcWinTrack != q.current_name() or lrcWinCount != q.lyric_count() or (lrcRowText.len() == 0 and q.lyric_count() > 0) {
+            rebuild_lrc_window(q)
+        }
+        if lrcFade < 1.0 {
+            lrcFade = lrcFade + 0.16
+            if lrcFade > 1.0 { lrcFade = 1.0 }
+        }
+        if lrcSlide < 1.0 {                     // ⑫ 换歌滑入（33ms 一步 ⇒ 约 0.3 秒到位 ✓）
+            lrcSlide = lrcSlide + 0.12
+            if lrcSlide > 1.0 { lrcSlide = 1.0 }
+        }
+        // ⑦ 空档提示（长前奏/长间奏 ⇒ 给一句话 ✓ 免得看着像卡住；阈值在 player.leno 里 ✓ 有单测）
+        int lcnt = q.lyric_count()
+        lrcStage = ""
+        if lcnt > 0 {
+            float pos0 = q.position()
+            int st = pl.lyric_stage(pos0, q.lyric_time(li), q.lyric_time(li + 1), li >= 0, li >= 0 and li + 1 < lcnt)
+            if st == 1 { lrcStage = "前奏中…" }
+            eif st == 2 { lrcStage = "间奏中…" }
+        }
+        // ⚠ 静止（暂停 + 没在换句 + 淡入结束）⇒ **不刷帧** ✓（本文件一贯纪律 ✓）
+        if q.playing or changed or lrcFade < 1.0 { SDL3.markFrameRedraw() }
+    }
+
+    // ==================== 折行窗口：把"当前句 ±6 句"摊成文本行（2026-10-08 ✓）====================
+    //   为什么摊平：折行后"一句"可能占 1..N 行 ⇒ 后面画/点/居中全按**文本行**算最简单 ✓
+    //   重算时机：换句 / 换歌 / 之前还是空的（歌词刚补读 ✓）—— **不是每帧** ✗
+    // ★★ 2026-10-11（用户口径）：**纯文本歌词**（整份没有时间 ✓ 见 player.lrc_from_text）走同一套
+    //   摊平 + 同一套绘制，只把两件事改掉 ⇒ **一行绘制代码都不用另写** ✓：
+    //     ① `lrcRowLine[k]` 记 **-1**（"不属于任何一句"）⇒ 画字那段的 `dist = |−1 − 0| = 1`
+    //        ⇒ 一律走**中档字号/淡色**那支（不大号、不高亮、不逐字 ✓ 正是"就显示文字" ✓）
+    //     ② 锚点从"当前句"改成**列表顶**（`lrcCurRow` 反推出"第 0 行落在面板上方 10px"✓）
+    //        —— `shift = (lrcCurRow - lrcWheel) * LRC_ROW` ⇒ y(第 0 行) = centerY − lrcCurRow*ROW ✓
+    //   且一次性摊**所有**行（那种歌词没有"当前句"⇒ 窗口化会让"第 7 行以后"永远看不到 ✗）；
+    //   它不随时间变 ⇒ 只算一次，几十行摊平的开销可忽略 ✓
+    func rebuild_lrc_window(Player q) {
+        int cur = lastLrcLine
+        if cur < 0 { cur = 0 }
+        bool plain = q.lyric_untimed()
+        lrcUntimed = plain
+        // ⚠ 存**原值**（纯文本时 lastLrcLine 是 -1）：tick_lrc 的"要不要重算"是拿 `lrcWinCur != li`
+        //   比的 ⇒ 存成 clamp 后的 0 就会**每拍都重算** ✗（本文件的纪律：不是每帧都重算 ✓）
+        lrcWinCur = lastLrcLine
+        lrcWinTrack = q.current_name()
+        lrcWinCount = q.lyric_count()
+        lrcRowLine = []
+        lrcRowText = []
+        lrcCurRow = 0.0
+        lrcCurRows = 1
+        int n = q.lyric_count()
+        if n <= 0 { return }
+        int lo = cur - 6
+        int hi = cur + 6
+        if plain { lo = 0; hi = n - 1 }
+        if lo < 0 { lo = 0 }
+        if hi > n - 1 { hi = n - 1 }
+        int i = lo
+        while i <= hi {
+            int dist = i - cur
+            if dist < 0 { dist = -dist }
+            float fsz = 12.5
+            if dist == 0 { fsz = 17.0 } eif dist == 1 { fsz = 14.0 }
+            if plain { fsz = 14.0 }          // 纯文本：一律中档（与下面"记 -1"那支对得上 ✓）
+            // ★ 2026-12-25：全屏歌词用自适应三档字号与列宽（fs_apply_scale 每帧算好 ✓）
+            //   fsColW / fsBigSz / fsMidSz / fsSmallSz 都随窗口缩放变化 ⇒ 折行跟着变 ✓
+            float availW = pbdef.LRC_W
+            if fsMode {
+                availW = fsColW
+                fsz = fsSmallSz
+                if dist == 0 { fsz = fsBigSz } eif dist == 1 { fsz = fsMidSz }
+                if plain { fsz = fsMidSz }
+            }
+            // 可用宽度 ÷ 半个字号 = 允许多少"半角单元"（留 34px 给左右留白 + 竖条 ✓）
+            int units = _int((availW - 34.0) / (fsz * 0.5))
+            Array[string] ps = pl.wrap_units(q.lyric_text_at(i), units)
+            if ps.len() == 0 { ps = [""] }
+            if i == cur {
+                if plain {
+                    lrcCurRows = 1
+                    // 让"第 0 行"落在面板上方 **30px**：y(0) = centerY − lrcCurRow*ROW = oy + 30
+                    //   ⚠ 面板高就是 LRC_H（浮层）/ 窗口高 fsH（全屏）⇒ 这个反推是稳的 ✓
+                    //   ⚠ 别贴太顶（10px 试过 ✗）：顶部有 ⑤ 那条**渐隐带**（oy+1 起 5 层 25px ✓）
+                    //     ⇒ 第一行会被压暗（截图里一眼就能看出来 ✓）⇒ 让出一整条带子 ✓
+                    float panelH = pbdef.LRC_H
+                    if fsMode { panelH = fsCtrlTop }   // 全屏：歌词区高 = 窗口高 − 底部控制条 ✓
+                    lrcCurRow = (panelH / 2.0 - 30.0) / row_px()
+                } else {
+                    lrcCurRows = ps.len()
+                    lrcCurRow = _float(lrcRowLine.len()) + (_float(ps.len()) - 1.0) * 0.5
+                }
+            }
+            int k = 0
+            while k < ps.len() {
+                lrcRowLine.add(if plain then -1 else i)   // -1 = "不是时间轴上的某一句"（见函数头 ① ✓）
+                lrcRowText.add(ps[k])
+                k = k + 1
+            }
+            i = i + 1
+        }
+    }
+
+    // ==================== 自绘：歌词浮层（2026-10-08 ✓ 从 ListBox 换成画布）====================
+    //   为什么换掉 `ListBox`：它整表**一套字号/行高** ⇒ 做不出"当前句放大 + 邻近句淡出" ✗（用户点名 ✓）
+    //   画什么（由下到上）：
+    //     ① 圆角白底 + 细边（画布是透明的 ⇒ 底得自己画 ✓）
+    //     ② **长句折行**：一句按字号折成 1..N 个文本行（先前超长句会顶到边上 ✗）
+    //     ③ 离"当前句"越远 ⇒ 字号档越小、越淡（假景深 ✓）；范围外**不画** ✓（省渲染 ✓）
+    //     ④ 当前句：大号 + 淡蓝高亮条（盖住它**折后的所有行** ✓）+ 左缘竖条 ✓
+    //        ★ 且按**句内进度逐字刷色**（未唱=冷灰、已唱=深色，从同一个起点画 ⇒ 前缀正好盖住 ✓）
+    //     ⑤ 上下两条**渐隐带**（用底色叠出来 ✓）⇒ 句子是淡出，不是被硬切 ✗
+    //     ⑥ 手翻过 ⇒ 右下角一颗"回到当前句"药丸 ✓；没歌词 ⇒ 一颗"立即下载歌词"药丸 ✓
+    //   ⚠ 平滑上滚：整块按 `lrcSmooth`（句内进度 ✓，折行的当前句按行数摊平 ✓）+ `lrcWheel` 平移 ✓
+    // ---- 三档字体 / 行高：浮层与全屏共用一套绘制（fsMode 决定取哪一档 ✓）----
+    func row_px(): float { if fsMode { return fsRowH } return pbdef.LRC_ROW }
+    func f_big(): Font { if fsMode { return fsFontBig } return lrcFontBig }
+    func f_mid(): Font { if fsMode { return fsFontMid } return lrcFontMid }
+    func f_small(): Font { if fsMode { return fsFontSmall } return lrcFontSmall }
+    func h_big(): float { if fsMode { return fsHBig } return lrcHBig }
+    func h_mid(): float { if fsMode { return fsHMid } return lrcHMid }
+    func h_small(): float { if fsMode { return fsHSmall } return lrcHSmall }
+
+    // ★ 2026-12-25：整窗全屏歌词的入口绘制（由宿主的 win.setOverlay 每帧调用 ✓ 在所有控件之上）
+    //   —— 底：深空黑；中：大号转动黑胶（复用 draw_disc，半径随短边）；上：歌词 + 右上两颗药丸
+    //   ⚠ fsW/fsH 存字段：rebuild_lrc_window 折行要按全屏列宽算 ✓
+    func draw_fs(Renderer r, float w, float h) {
+        if not fsMode or w < 120.0 or h < 120.0 { return }
+        fsW = w
+        fsH = h
+        fs_apply_scale(w, h)          // ★ 先按窗口尺寸定缩放（字号/行高/列宽/底条高 ✓）
+        // ★ 2026-12-28 v32：MV 播放期间走专用轻量层。
+        //   视频由 ffplay 子窗口自己渲染，主窗口只需铺一层深色底 + 控制条 + 右上药丸。
+        //   旧路径还画满屏背景纹理、唱片柔光、渐变圆角框、发光圆等重图元，软件渲染下与
+        //   ffplay 抢 CPU；跳转重启 ffplay 后单帧可达 1~2s，主循环被拖死、界面无响应。
+        if fsMvActive { self.draw_fs_mv_light(r, w, h); return }
+        // ★ 2026-12-29 整改 A1：歌曲全屏默认走轻量绘制层（与 MV 轻量层同口径）。
+        //   设置 LENO_FS_LIGHT=0 可切回下方完整渲染（视觉回退开关 ✓）
+        if _env_or("LENO_FS_LIGHT", "1") != "0" { self.draw_fs_song_light(r, w, h); return }
+        // ① 深空黑底（图还没到时先铺一块幕布）
+        r.setColor(#070C18FF)
+        r.fillRect(0.0, 0.0, w, h)
+        // ①b ★ 2026-12-26：背景图（歌手图 → 专辑封面 → 歌曲意境图）铺满裁切 + 压暗，歌词才压得住
+        ensure_fs_bg_tex(r)
+        float lyrH = fsCtrlTop
+        if fsBgTex != null {
+            var[float, float](iw, ih) = r.getTextureSize(fsBgTex)
+            if iw > 1.0 and ih > 1.0 {
+                float k = w / iw
+                float ky = h / ih
+                if ky > k { k = ky }
+                float dw = iw * k
+                float dh = ih * k
+                r.setTextureAlpha(fsBgTex, 255)
+                r.drawTextureFromTo(fsBgTex, 0.0, 0.0, iw, ih, (w - dw) * 0.5, (h - dh) * 0.5, dw, dh)
+            }
+            // 压暗：整体轻压 + 纵向渐变（上透亮看得到图、下压沉衬底条）⇒ 图看得清、歌词也压得住 ✓
+            r.setColorFloat(0.016, 0.031, 0.071, 0.36)
+            r.fillRect(0.0, 0.0, w, h)
+            r.fillGradientRect(0.0, 0.0, w, h, #050A1438, #03060DD0, 0)
+        }
+        // ② 歌词区 = 窗口高 − 底部控制条；★ 2026-12-26：转动的播放机挪到左上角并缩小
+        float rad = (if w < lyrH then w else lyrH) * 0.14
+        if rad > 150.0 { rad = 150.0 }
+        if rad < 34.0 { rad = 34.0 }
+        float mg = 26.0 * fsScale
+        if mg < 14.0 { mg = 14.0 }
+        float cx = mg + rad
+        float cy = mg + rad
+        // 唱片外圈柔光 + 投影，压在背景图上也有层次
+        r.setColorFloat(0.0, 0.0, 0.0, 0.45)
+        r.fillCircle(cx + rad * 0.05, cy + rad * 0.07, rad * 1.10)
+        r.setColorFloat(0.30, 0.58, 1.0, 0.20)
+        r.fillCircle(cx, cy, rad * 1.10)
+        self.draw_disc(r, cx, cy, rad)
+        // ③ 盘面压一层半透深色（轻压即可：让盘面与背景融合，又看得清黑胶纹理 ✓）
+        r.setColorFloat(pbdef.FS_BG_R, pbdef.FS_BG_G, pbdef.FS_BG_B, 0.16)
+        r.fillCircle(cx, cy, rad * 1.02)
+        // ④ 歌词：列宽随窗口缩放（fsColW ✓），在整窗水平居中；垂直居中于歌词区 ✓
+        //   ★ v10：MV 在窗口内播放时，歌词区换成 16:9 视频框（内嵌 ffplay 子窗口盖上去 ✓）
+        float colW = fsColW
+        float colX = (w - colW) * 0.5
+        if fsMvActive {
+            float sc = fsScale
+            float ctrlH = 78.0 * sc
+            if ctrlH < 64.0 { ctrlH = 64.0 }
+            float maxW = w * 0.62
+            float maxH = lyrH * 0.86 - ctrlH
+            if maxH < 200.0 { maxH = lyrH * 0.55 }
+            float vw = maxW
+            float vh = vw * 9.0 / 16.0
+            if vh > maxH { vh = maxH; vw = vh * 16.0 / 9.0 }
+            if vw < 320.0 { vw = 320.0; vh = 180.0 }
+            float vx = (w - vw) * 0.5
+            float totalH = vh + ctrlH
+            float vy = (lyrH - totalH) * 0.5
+            if vy < 12.0 { vy = 12.0 }
+            fsMvRectX = vx
+            fsMvRectY = vy
+            fsMvRectW = vw
+            fsMvRectH = vh
+            // 外发光投影 + 深色玻璃底板（整块 = 视频 16:9 + 下方控制条）
+            r.setColorFloat(0.0, 0.0, 0.0, 0.50)
+            r.fillRoundedRect(vx - 10.0, vy - 6.0, vw + 20.0, totalH + 20.0, 14.0)
+            r.fillGradientRoundedRect(vx - 5.0, vy - 5.0, vw + 10.0, totalH + 10.0, 10.0, #244066FF, #0A1222FF, 0)
+            r.setColor(#060810FF)
+            r.fillRoundedRect(vx, vy, vw, vh, 6.0)
+            r.drawTextCentered(fsFontSmall, "MV 加载中…", vx, vw, vy + vh * 0.5 - fsHSmall * 0.5 - 8.0, #C6D2E8FF)
+            r.drawTextCentered(fsFontSmall, "正在寻找最佳画质，请稍候", vx, vw, vy + vh * 0.5 + fsHSmall * 0.5 + 6.0, #7E8CA6FF)
+            // 视频下方控制条（内嵌 ffplay 子窗口只盖 vh 高 ⇒ 这条不会被遮住 ✓）
+            float sy = vy + vh
+            r.fillGradientRect(vx, sy, vw, ctrlH, #0E1B30FF, #070E1CFF, 0)
+            r.setColor(#29466FFF)
+            r.fillRect(vx, sy, vw, 1.0)
+            draw_fs_mv_controls(r, vx, sy, vw, ctrlH)
+            // 外框描边压在最上层
+            r.setColor(#5F9BE8FF)
+            r.drawRoundedRect(vx - 5.0, vy - 5.0, vw + 10.0, totalH + 10.0, 10.0)
+        } else {
+            fsMvRectW = 0.0
+            fsMvRectH = 0.0
+            fsMvBarX = -1.0
+            fsMvPrevX = -1.0
+            fsMvPlayX = -1.0
+            fsMvNextX = -1.0
+            fsMvSrcX = -1.0
+            draw_lyrics(r, colX, 0.0, colW, lyrH)
+        }
+        // ⑤ 右上两颗药丸（「退出全屏」「搜索 MV」）—— 玻璃渐变 + 细描边；悬停/按下有反馈 ✓
+        // ★ 2026-12-29：全屏 5 秒无操作自动隐藏药丸/提示/底部控制条
+        if not fsUiHidden {
+        int hv0 = fsHoverId
+        float bw = 92.0
+        float bh = 30.0
+        float bx = w - bw - 16.0
+        float by = 14.0
+        // 退出全屏
+        r.fillGradientRoundedRect(bx, by, bw, bh, 15.0, #274469FF, #13223BFF, 0)
+        if hv0 == 1 { r.fillGradientRoundedRect(bx, by, bw, bh, 15.0, #3B6EB3FF, #1B355CFF, 0) }
+        if fsPressId == 1 { r.fillGradientRoundedRect(bx, by, bw, bh, 15.0, #1A3050FF, #0F1C33FF, 0) }
+        r.setColor(if hv0 == 1 then #A8D8FFFF else #42669AFF)
+        r.drawRoundedRect(bx, by, bw, bh, 15.0)
+        r.drawTextCentered(fsFontSmall, "退出全屏", bx, bw, by + (bh - fsHSmall) * 0.5, if hv0 == 1 then #FFFFFFFF else #E6EDFAFF)
+        fsExitX = bx
+        fsExitY = by
+        string kw = self.fs_mv_keyword()
+        if fsMvActive {
+            // MV 播放中：右上「下载 MV」+「关闭 MV」两颗药丸
+            fsMvX = -1.0
+            fsMvY = -1.0
+            float dy = by + bh + 8.0
+            bool dhv = hv0 == 6
+            string dlLabel = "下载 MV"
+            if fsMvDlState == 1 { dlLabel = "下载中…" }
+            eif fsMvDlState == 2 { dlLabel = "已下载" }
+            eif fsMvDlState == 3 { dlLabel = "重试下载" }
+            r.fillGradientRoundedRect(bx, dy, bw, bh, 15.0, #274469FF, #13223BFF, 0)
+            if dhv and fsMvDlState != 1 and fsMvDlState != 2 { r.fillGradientRoundedRect(bx, dy, bw, bh, 15.0, #3B6EB3FF, #1B355CFF, 0) }
+            if fsPressId == 6 { r.fillGradientRoundedRect(bx, dy, bw, bh, 15.0, #1A3050FF, #0F1C33FF, 0) }
+            r.setColor(if dhv then #A8D8FFFF else #42669AFF)
+            r.drawRoundedRect(bx, dy, bw, bh, 15.0)
+            r.drawTextCentered(fsFontSmall, dlLabel, bx, bw, dy + (bh - fsHSmall) * 0.5, if dhv then #FFFFFFFF else #E6EDFAFF)
+            fsMvDlX = bx
+            fsMvDlY = dy
+            float cy2 = dy + bh + 8.0
+            bool chv = hv0 == 7
+            r.fillGradientRoundedRect(bx, cy2, bw, bh, 15.0, #4A2C3AFF, #261820FF, 0)
+            if chv { r.fillGradientRoundedRect(bx, cy2, bw, bh, 15.0, #7A3E55FF, #3A222EFF, 0) }
+            if fsPressId == 7 { r.fillGradientRoundedRect(bx, cy2, bw, bh, 15.0, #2E1820FF, #1A0E14FF, 0) }
+            r.setColor(if chv then #FFB3C8FF else #7A5668FF)
+            r.drawRoundedRect(bx, cy2, bw, bh, 15.0)
+            r.drawTextCentered(fsFontSmall, "关闭 MV", bx, bw, cy2 + (bh - fsHSmall) * 0.5, if chv then #FFFFFFFF else #F2DCE4FF)
+            fsMvCloseX = bx
+            fsMvCloseY = cy2
+        } else {
+            fsMvDlX = -1.0
+            fsMvDlY = -1.0
+            fsMvCloseX = -1.0
+            fsMvCloseY = -1.0
+            if kw != "" {
+                float my = by + bh + 8.0
+                bool mvh = hv0 == 2
+                r.fillGradientRoundedRect(bx, my, bw, bh, 15.0, #274469FF, #13223BFF, 0)
+                if mvh { r.fillGradientRoundedRect(bx, my, bw, bh, 15.0, #3B6EB3FF, #1B355CFF, 0) }
+                if fsPressId == 2 { r.fillGradientRoundedRect(bx, my, bw, bh, 15.0, #1A3050FF, #0F1C33FF, 0) }
+                r.setColor(if mvh then #A8D8FFFF else #42669AFF)
+                r.drawRoundedRect(bx, my, bw, bh, 15.0)
+                r.drawTextCentered(fsFontSmall, "播放 MV", bx, bw, my + (bh - fsHSmall) * 0.5, if mvh then #FFFFFFFF else #E6EDFAFF)
+                fsMvX = bx
+                fsMvY = my
+            } else {
+                fsMvX = -1.0
+                fsMvY = -1.0
+            }
+        }
+        // ⑥ 左上角小提示（暗灰；唱机挪到左上角后，提示改到唱机正下方居中 ✓）
+        float tipW = 0.0
+        var[float, float](_tw, _twh) = fsFontSmall.measureString("ESC 或点右上「退出全屏」返回")
+        tipW = _tw
+        float tipX = cx - tipW * 0.5
+        if tipX < 10.0 { tipX = 10.0 }
+        float tipY = cy + rad * 1.10 + 8.0
+        if tipY + fsHSmall > fsCtrlTop - 6.0 { tipY = fsCtrlTop - 6.0 - fsHSmall }
+        r.drawText(fsFontSmall, "ESC 或点右上「退出全屏」返回", tipX, tipY, #9DB4D4FF)
+        // ⑦ 底部播放控制条（进度条 + 上一首/播放暂停/下一首；MV 播放时改由 MV 卡片内的控制条接管 ✓）
+        if not fsMvActive { draw_fs_controls(r, w, h) }
+        // ⑧ 全屏内短提示（拖动松手后的"已跳到…"；底条上方居中显示几秒 ✓）
+        draw_fs_msg(r, w, h)
+        }
+    }
+
+    // ★ 2026-12-28 v32：MV 专用轻量全屏层（重新设计的 MV 渲染路径）
+    //   只做三件事：纯色底、视频框下方的控制条、右上三颗药丸。
+    //   视频框坐标必须与旧 draw_fs 完全一致（宿主 syncMvWindow 用 fs_mv_rect 摆 ffplay 子窗口），
+    //   命中区字段也必须全部填好（事件处理依赖上一帧存下的矩形）。
+    //   禁用图元：drawTextureFromTo（满屏缩放）、fillGradientRect / fillGradientRoundedRect（逐像素渐变）、
+    //             fillCircle（发光/柔光）、draw_disc（多圆叠加）。软件渲染下这些与 ffplay 抢 CPU，
+    //             跳转重启 ffplay 后单帧可达秒级，主循环被拖死 ⇒ 界面无响应。
+    func draw_fs_mv_light(Renderer r, float w, float h) {
+        r.setColor(#070C18FF)
+        r.fillRect(0.0, 0.0, w, h)
+        float sc = fsScale
+        float lyrH = fsCtrlTop
+        float ctrlH = 78.0 * sc
+        if ctrlH < 64.0 { ctrlH = 64.0 }
+        float maxW = w * 0.62
+        float maxH = lyrH * 0.86 - ctrlH
+        if maxH < 200.0 { maxH = lyrH * 0.55 }
+        float vw = maxW
+        float vh = vw * 9.0 / 16.0
+        if vh > maxH { vh = maxH; vw = vh * 16.0 / 9.0 }
+        if vw < 320.0 { vw = 320.0; vh = 180.0 }
+        float vx = (w - vw) * 0.5
+        float totalH = vh + ctrlH
+        float vy = (lyrH - totalH) * 0.5
+        if vy < 12.0 { vy = 12.0 }
+        fsMvRectX = vx
+        fsMvRectY = vy
+        fsMvRectW = vw
+        fsMvRectH = vh
+        // 视频框内不绘制（ffplay 子窗口覆盖），只画框外控制条底
+        float sy = vy + vh
+        // ★ 2026-12-29：全屏 5 秒无操作自动隐藏 MV 控制条 + 右上药丸（视频框本身不受影响）
+        if not fsUiHidden {
+        r.setColor(#0E1B30FF)
+        r.fillRect(vx, sy, vw, ctrlH)
+        r.setColor(#29466FFF)
+        r.fillRect(vx, sy, vw, 1.0)
+        draw_fs_mv_controls_light(r, vx, sy, vw, ctrlH)
+        // 右上三颗药丸（纯色；悬停/按下反馈保留，但不画渐变与描边）
+        int hv0 = fsHoverId
+        float bw = 92.0
+        float bh = 30.0
+        float bx = w - bw - 16.0
+        float by = 14.0
+        float k1 = self.fs_press_scale(1)
+        float pw1 = bw * k1
+        float ph1 = bh * k1
+        float px1 = bx + (bw - pw1) * 0.5
+        float py1 = by + (bh - ph1) * 0.5
+        r.setColor(if hv0 == 1 then #3B6EB3FF else #274469FF)
+        r.fillRoundedRect(px1, py1, pw1, ph1, 15.0 * k1)
+        r.drawTextCentered(fsFontSmall, "退出全屏", px1, pw1, py1 + (ph1 - fsHSmall) * 0.5, if hv0 == 1 then #FFFFFFFF else #E6EDFAFF)
+        fsExitX = bx
+        fsExitY = by
+        fsMvX = -1.0
+        fsMvY = -1.0
+        float dy = by + bh + 8.0
+        string dlLabel = "下载 MV"
+        if fsMvDlState == 1 { dlLabel = "下载中…" }
+        eif fsMvDlState == 2 { dlLabel = "已下载" }
+        eif fsMvDlState == 3 { dlLabel = "重试下载" }
+        float k6 = self.fs_press_scale(6)
+        float pw6 = bw * k6
+        float ph6 = bh * k6
+        float px6 = bx + (bw - pw6) * 0.5
+        float py6 = dy + (bh - ph6) * 0.5
+        r.setColor(if hv0 == 6 then #3B6EB3FF else #274469FF)
+        r.fillRoundedRect(px6, py6, pw6, ph6, 15.0 * k6)
+        r.drawTextCentered(fsFontSmall, dlLabel, px6, pw6, py6 + (ph6 - fsHSmall) * 0.5, if hv0 == 6 then #FFFFFFFF else #E6EDFAFF)
+        fsMvDlX = bx
+        fsMvDlY = dy
+        float cy2 = dy + bh + 8.0
+        float k7 = self.fs_press_scale(7)
+        float pw7 = bw * k7
+        float ph7 = bh * k7
+        float px7 = bx + (bw - pw7) * 0.5
+        float py7 = cy2 + (bh - ph7) * 0.5
+        r.setColor(if hv0 == 7 then #7A3E55FF else #4A2C3AFF)
+        r.fillRoundedRect(px7, py7, pw7, ph7, 15.0 * k7)
+        r.drawTextCentered(fsFontSmall, "关闭 MV", px7, pw7, py7 + (ph7 - fsHSmall) * 0.5, #F2DCE4FF)
+        fsMvCloseX = bx
+        fsMvCloseY = cy2
+        draw_fs_msg(r, w, h)
+        }
+    }
+
+    // MV 轻量控制条：与原 draw_fs_mv_controls 的布局/命中区完全一致，只把重图元换成纯色图元
+    pri func draw_fs_mv_controls_light(Renderer r, float x0, float y0, float w, float h) {
+        float sc = fsScale
+        float pos = fsMvPos
+        float dur = fsMvDur
+        float ratio = 0.0
+        if dur > 0.5 { ratio = pos / dur }
+        if fsMvSeeking { ratio = fsMvSeekRatio }
+        if ratio < 0.0 { ratio = 0.0 }
+        if ratio > 1.0 { ratio = 1.0 }
+        float shownPos = pos
+        if fsMvSeeking and dur > 0.5 { shownPos = dur * ratio }
+        float hs = fsHSmall
+        float pad = 18.0 * sc
+        float py = y0 + 22.0 * sc
+        string tL = self.fmt_time(shownPos)
+        string tR = if dur > 0.5 then self.fmt_time(dur) else "--:--"
+        r.drawText(fsFontSmall, tL, x0 + pad, py - hs * 0.5, #9BB3D4FF)
+        var[float, float](wr2, _hr2) = fsFontSmall.measureString(tR)
+        r.drawText(fsFontSmall, tR, x0 + w - pad - wr2, py - hs * 0.5, #9BB3D4FF)
+        float tw = 46.0 * sc
+        if tw < 38.0 { tw = 38.0 }
+        float bx0 = x0 + pad + tw + 10.0 * sc
+        float bx1 = x0 + w - pad - tw - 10.0 * sc
+        float twd = bx1 - bx0
+        if twd < 60.0 { twd = 60.0 }
+        float th = 4.5 * sc
+        if th < 3.2 { th = 3.2 }
+        r.setColor(#1C304DFF)
+        r.fillRect(bx0, py - th * 0.5, twd, th)
+        if ratio > 0.0 {
+            float fw = twd * ratio
+            if fw < th { fw = th }
+            r.setColor(#3F92FFFF)
+            r.fillRect(bx0, py - th * 0.5, fw, th)
+        }
+        r.setColor(#F5F8FFFF)
+        r.fillRoundedRect(bx0 + twd * ratio - th, py - th, th * 2.0, th * 2.0, th)
+        fsMvBarX = bx0
+        fsMvBarY = py - 14.0 * sc
+        fsMvBarW = twd
+        fsMvBarH = 28.0 * sc
+        // 下行：上一曲 / 暂停继续 / 下一曲 + 换播放源
+        float by = y0 + h - 27.0 * sc
+        float cxm = x0 + w * 0.5
+        float rs = 15.0 * sc
+        if rs < 12.0 { rs = 12.0 }
+        float rp = 20.0 * sc
+        if rp < 16.0 { rp = 16.0 }
+        float sp = 64.0 * sc
+        if sp < 52.0 { sp = 52.0 }
+        int hv = fsHoverId
+        float px = cxm - sp
+        float k8 = self.fs_press_scale(8)
+        float rs8 = rs * k8
+        r.setColor(if hv == 8 then #3B4C70FF else #273148FF)
+        r.fillRoundedRect(px - rs8, by - rs8, rs8 * 2.0, rs8 * 2.0, rs8)
+        draw_fs_prev(r, px, by, rs8, #D8E2F3FF)
+        fsMvPrevX = px
+        fsMvPrevY = by
+        fsMvPrevR = rs
+        float k9 = self.fs_press_scale(9)
+        float rp9 = rp * k9
+        r.setColor(if hv == 9 then #5596F8FF else #3F92FFFF)
+        r.fillRoundedRect(cxm - rp9, by - rp9, rp9 * 2.0, rp9 * 2.0, rp9)
+        if fsMvPlaying { draw_fs_pause(r, cxm, by, rp9, #FFFFFFFF) }
+        else { draw_fs_play(r, cxm, by, rp9, #FFFFFFFF) }
+        fsMvPlayX = cxm
+        fsMvPlayY = by
+        fsMvPlayR = rp
+        float nx = cxm + sp
+        float k10 = self.fs_press_scale(10)
+        float rs10 = rs * k10
+        r.setColor(if hv == 10 then #3B4C70FF else #273148FF)
+        r.fillRoundedRect(nx - rs10, by - rs10, rs10 * 2.0, rs10 * 2.0, rs10)
+        draw_fs_next(r, nx, by, rs10, #D8E2F3FF)
+        fsMvNextX = nx
+        fsMvNextY = by
+        fsMvNextR = rs
+        float sw = 92.0 * sc
+        if sw < 78.0 { sw = 78.0 }
+        float sh = 28.0 * sc
+        if sh < 24.0 { sh = 24.0 }
+        float sx = x0 + w - pad - sw
+        float sMinX = nx + rs + 14.0 * sc
+        if sx < sMinX {
+            sx = sMinX
+            sw = x0 + w - pad - sx
+            if sw < 56.0 { sw = 56.0; sx = x0 + w - pad - sw }
+        }
+        float sy2 = by - sh * 0.5
+        float k12 = self.fs_press_scale(12)
+        float sw12 = sw * k12
+        float sh12 = sh * k12
+        float sx12 = sx + (sw - sw12) * 0.5
+        float sy12 = sy2 + (sh - sh12) * 0.5
+        r.setColor(if hv == 12 then #3B6EB3FF else #274469FF)
+        r.fillRoundedRect(sx12, sy12, sw12, sh12, sh12 * 0.5)
+        string slbl = "换播放源"
+        if sw < 80.0 { slbl = "换源" }
+        r.drawTextCentered(fsFontSmall, slbl, sx12, sw12, sy12 + (sh12 - fsHSmall) * 0.5, #E6EDFAFF)
+        fsMvSrcX = sx
+        fsMvSrcY = sy2
+        fsMvSrcW = sw
+        fsMvSrcH = sh
+    }
+
+    // ★ 2026-12-29 整改 A1：歌曲全屏轻量绘制层
+    //   旧 draw_fs 每帧画满屏纹理缩放 + 纵向渐变 + 唱片 15~18 个圆/环 + 当前句裁剪二绘 + 10 条渐隐带
+    //   + 控制条渐变/发光，软件渲染下单帧 65~95 图元。
+    //   轻量层：纯色底 + 简化唱片（4 图元）+ 单行歌词（无渐变/二绘）+ 纯色控制条（~20 图元），
+    //   **所有命中矩形与旧路径逐字一致**，事件层与 syncMvWindow 无需感知 ✓
+    func draw_fs_song_light(Renderer r, float w, float h) {
+        r.setColor(#070C18FF)
+        r.fillRect(0.0, 0.0, w, h)
+        // ★ 2026-12-29 修复：轻量层恢复歌词背景图（歌手图 → 专辑封面 → 意境图）
+        //   只画一张满屏贴图 + 一层纯色压暗（不画旧版的纵向渐变），既保留观感又控制图元数 ✓
+        ensure_fs_bg_tex(r)
+        if fsBgTex != null {
+            var[float, float](iw, ih) = r.getTextureSize(fsBgTex)
+            if iw > 1.0 and ih > 1.0 {
+                float k = w / iw
+                float ky = h / ih
+                if ky > k { k = ky }
+                float dw = iw * k
+                float dh = ih * k
+                r.setTextureAlpha(fsBgTex, 255)
+                r.drawTextureFromTo(fsBgTex, 0.0, 0.0, iw, ih, (w - dw) * 0.5, (h - dh) * 0.5, dw, dh)
+            }
+            r.setColorFloat(0.016, 0.031, 0.071, 0.42)
+            r.fillRect(0.0, 0.0, w, h)
+        }
+        float lyrH = fsCtrlTop
+        // ① 简化唱片：仅底盘 + 中心标签 + 中心孔 + 一根随 discAngle 转的高光条（4 图元）
+        float rad = (if w < lyrH then w else lyrH) * 0.14
+        if rad > 150.0 { rad = 150.0 }
+        if rad < 34.0 { rad = 34.0 }
+        float mg = 26.0 * fsScale
+        if mg < 14.0 { mg = 14.0 }
+        float cx = mg + rad
+        float cy = mg + rad
+        r.setColor(#0B1220FF)
+        r.fillCircle(cx, cy, rad)
+        r.setColor(#3A93FFFF)
+        r.fillCircle(cx, cy, rad * 0.40)
+        r.setColor(#050A14AA)
+        r.fillCircle(cx, cy, rad * 0.09)
+        float a = discAngle * 3.14159265 / 180.0
+        r.setColor(#FFFFFF66)
+        r.drawLine(cx + maths.cos(a) * rad * 0.44, cy + maths.sin(a) * rad * 0.44,
+                   cx + maths.cos(a) * rad * 0.84, cy + maths.sin(a) * rad * 0.84)
+        // ② 歌词：复用折行缓存 lrcRowText / lrcRowLine，当前句只画一次（不做裁剪二绘/渐隐带）
+        float colW = fsColW
+        float colX = (w - colW) * 0.5
+        fsMvRectW = 0.0
+        fsMvRectH = 0.0
+        fsMvBarX = -1.0
+        fsMvPrevX = -1.0
+        fsMvPlayX = -1.0
+        fsMvNextX = -1.0
+        fsMvSrcX = -1.0
+        self.draw_lyrics_light(r, colX, 0.0, colW, lyrH)
+        // ③④ 右上药丸 + 底部控制条：★ 2026-12-29 全屏 5 秒无操作自动隐藏（隐藏期间不画）
+        if not fsUiHidden {
+            self.draw_fs_pills_song_light(r, w, h)
+            self.draw_fs_controls_light(r, w, h)
+            draw_fs_msg(r, w, h)
+        }
+    }
+
+    // 轻量歌词：一次绘制，无渐变/裁剪二绘/渐隐带；命中/状态字段与 draw_lyrics 全屏分支对齐
+    pri func draw_lyrics_light(Renderer r, float ox, float oy, float cw, float ch) {
+        if cw < 60.0 or ch < 60.0 { return }
+        pinX = -1.0
+        pinY = -1.0
+        fsEntryX = -1.0
+        fsEntryY = -1.0
+        pillBackX = -1.0
+        pillBackY = -1.0
+        pillFetchX = -1.0
+        pillFetchY = -1.0
+        int n = 0
+        if p is Player => q { n = q.lyric_count() }
+        if n <= 0 {
+            bool searching = lrcAutoState == "searching"
+            r.drawTextCentered(fsFontMid, if searching then "正在自动搜索歌词…" else "暂无歌词", ox, cw, oy + ch * 0.5 - 10.0, #9CB3D3FF)
+            r.drawTextCentered(fsFontSmall, if searching then "找到后会自动显示" else "可以稍后再试", ox, cw, oy + ch * 0.5 + 28.0, #7189ACFF)
+            return
+        }
+        if lrcRowText.len() == 0 {
+            if p is Player => q2 { rebuild_lrc_window(q2) }
+        }
+        int cur = lastLrcLine
+        if cur < 0 { cur = 0 }
+        float rowH = row_px()
+        Font fb = f_big()
+        Font fm = f_mid()
+        Font fl = fsFontFar
+        float hb = h_big()
+        float hm = h_mid()
+        float hl = fsHFar
+        float centerY = oy + ch * 0.50
+        float smoothRows = 0.0
+        if lrcCurRows > 0 { smoothRows = lrcSmooth / _float(lrcCurRows) }
+        float shift = (lrcCurRow + smoothRows - lrcWheel) * rowH - (1.0 - lrcSlide) * 18.0
+        int ri = 0
+        while ri < lrcRowText.len() {
+            float y = centerY + _float(ri) * rowH - shift
+            if y > oy - 32.0 and y < oy + ch + 32.0 {
+                string tx = lrcRowText[ri]
+                int li = lrcRowLine[ri]
+                int dist = li - cur
+                if dist < 0 { dist = -dist }
+                if dist == 0 {
+                    r.drawTextCentered(fb, tx, ox, cw, y - hb * 0.5, ui.lyric_cur_sung_of(true))
+                } eif dist == 1 {
+                    r.drawTextCentered(fm, tx, ox, cw, y - hm * 0.5, ui.lyric_next_of(true))
+                } else {
+                    r.drawTextCentered(fl, tx, ox, cw, y - hl * 0.5, ui.lyric_far_of(true))
+                }
+            }
+            ri = ri + 1
+        }
+        if lrcWheel > 2.0 or lrcWheel < -2.0 {
+            float bw2 = 104.0
+            float bh2 = 26.0
+            float bx2 = ox + cw - bw2 - 12.0
+            float by2 = oy + ch - bh2 - 10.0
+            r.setColor(ui.lyric_back_bg_of(true))
+            r.fillRoundedRect(bx2, by2, bw2, bh2, 13.0)
+            string pillTx = "回到当前句"
+            if lrcUntimed { pillTx = "回到开头" }
+            r.drawTextCentered(fsFontSmall, pillTx, bx2, bw2, by2 + (bh2 - fsHSmall) * 0.5, ui.lyric_back_tx_of(true))
+            pillBackX = bx2 - ox
+            pillBackY = by2 - oy
+        }
+        if lrcStage != "" {
+            r.drawTextCentered(fsFontSmall, lrcStage, ox, cw, oy + 7.0, ui.lyric_stage_of(true))
+        }
+    }
+
+    // 右上药丸轻量版（命中区与 draw_fs 完全一致）
+    pri func draw_fs_pills_song_light(Renderer r, float w, float h) {
+        int hv0 = fsHoverId
+        float bw = 92.0
+        float bh = 30.0
+        float bx = w - bw - 16.0
+        float by = 14.0
+        // ★ 2026-12-29：按动动画（按下时药丸缩小到 0.88、松开回弹；命中矩形保持原尺寸）
+        float k1 = self.fs_press_scale(1)
+        float pw1 = bw * k1
+        float ph1 = bh * k1
+        float px1 = bx + (bw - pw1) * 0.5
+        float py1 = by + (bh - ph1) * 0.5
+        r.setColor(if hv0 == 1 then #3B6EB3FF else #274469FF)
+        r.fillRoundedRect(px1, py1, pw1, ph1, 15.0 * k1)
+        r.drawTextCentered(fsFontSmall, "退出全屏", px1, pw1, py1 + (ph1 - fsHSmall) * 0.5, if hv0 == 1 then #FFFFFFFF else #E6EDFAFF)
+        fsExitX = bx
+        fsExitY = by
+        fsMvDlX = -1.0
+        fsMvDlY = -1.0
+        fsMvCloseX = -1.0
+        fsMvCloseY = -1.0
+        string kw = self.fs_mv_keyword()
+        if kw != "" {
+            float my = by + bh + 8.0
+            float k2 = self.fs_press_scale(2)
+            float pw2 = bw * k2
+            float ph2 = bh * k2
+            float px2 = bx + (bw - pw2) * 0.5
+            float py2 = my + (bh - ph2) * 0.5
+            r.setColor(if hv0 == 2 then #3B6EB3FF else #274469FF)
+            r.fillRoundedRect(px2, py2, pw2, ph2, 15.0 * k2)
+            r.drawTextCentered(fsFontSmall, "播放 MV", px2, pw2, py2 + (ph2 - fsHSmall) * 0.5, if hv0 == 2 then #FFFFFFFF else #E6EDFAFF)
+            fsMvX = bx
+            fsMvY = my
+        } else {
+            fsMvX = -1.0
+            fsMvY = -1.0
+        }
+    }
+
+    // ★ 2026-12-29 整改 C2：边下边播时在进度条上标出「未缓冲区间」（斜纹/深色），
+    //   拖动前就能看清哪一段可跳，避免拖到未下载处像卡死 ✓
+    pri func draw_fs_buffered(Renderer r, float x0, float py, float twd, float th, float dur) {
+        if dur <= 0.5 { return }
+        float buffered = 1.0
+        if p is Player => qs {
+            if qs.is_streaming() and not qs.streamDone {
+                buffered = qs.avail_seconds() / dur
+            }
+        }
+        if buffered >= 0.995 { return }
+        if buffered < 0.0 { buffered = 0.0 }
+        float bx = x0 + twd * buffered
+        float bw = x0 + twd - bx
+        if bw < 1.0 { return }
+        r.setColor(#243044FF)
+        r.fillRect(bx, py - th * 0.5, bw, th)
+        int k = 0
+        while _float(k) * 12.0 < bw {
+            r.setColor(#445B82FF)
+            r.fillRect(bx + _float(k) * 12.0, py - th * 0.5, 4.0, th)
+            k = k + 1
+        }
+    }
+
+    // 底部控制条轻量版：几何与命中区逐字对齐 draw_fs_controls，去掉渐变/发光/柔光圆
+    pri func draw_fs_controls_light(Renderer r, float w, float h) {
+        float sc = fsScale
+        float bh = fsBarH
+        float y0 = h - bh
+        r.setColor(#0A1020FF)
+        r.fillRect(0.0, y0, w, bh)
+        float pos = 0.0
+        float dur = 0.0
+        bool playing = false
+        if p is Player => q {
+            dur = q.duration()
+            pos = q.position()
+            playing = q.playing
+        }
+        float ratio = 0.0
+        if dur > 0.5 { ratio = pos / dur }
+        if fsSeeking { ratio = fsSeekRatio }
+        if ratio < 0.0 { ratio = 0.0 }
+        if ratio > 1.0 { ratio = 1.0 }
+        float shownPos = pos
+        if fsSeeking and dur > 0.5 { shownPos = dur * ratio }
+        float hs = fsHSmall
+        float py = y0 + bh * 0.30
+        float sidePad = 28.0 * sc
+        string tL = self.fmt_time(shownPos)
+        string tR = self.fmt_time(dur)
+        r.drawText(fsFontSmall, tL, sidePad, py - hs * 0.5, #9BB3D4FF)
+        var[float, float](wr2, _hr2) = fsFontSmall.measureString(tR)
+        r.drawText(fsFontSmall, tR, w - sidePad - wr2, py - hs * 0.5, #9BB3D4FF)
+        float tw = 58.0 * sc
+        if tw < 44.0 { tw = 44.0 }
+        float x0 = sidePad + tw + 14.0 * sc
+        float x1 = w - sidePad - tw - 14.0 * sc
+        float twd = x1 - x0
+        if twd < 80.0 { twd = 80.0 }
+        float th = 5.0 * sc
+        if th < 3.5 { th = 3.5 }
+        r.setColor(#1C304DFF)
+        r.fillRoundedRect(x0, py - th * 0.5, twd, th, th * 0.5)
+        self.draw_fs_buffered(r, x0, py, twd, th, dur)
+        if ratio > 0.0 {
+            float fw = twd * ratio
+            if fw < th { fw = th }
+            r.setColor(#3F92FFFF)
+            r.fillRoundedRect(x0, py - th * 0.5, fw, th, th * 0.5)
+        }
+        r.setColor(#F5F8FFFF)
+        r.fillRoundedRect(x0 + twd * ratio - th, py - th, th * 2.0, th * 2.0, th)
+        fsSeekX = x0
+        fsSeekY = py - 16.0 * sc
+        fsSeekW = twd
+        fsSeekH = 32.0 * sc
+        float by2 = y0 + bh * 0.70
+        float rp = 27.0 * sc
+        if rp < 22.0 { rp = 22.0 }
+        float rs = 19.0 * sc
+        if rs < 15.0 { rs = 15.0 }
+        float sp = 88.0 * sc
+        if sp < 76.0 { sp = 76.0 }
+        float cxm = w * 0.5
+        float dh = 62.0 * sc
+        if dh < 50.0 { dh = 50.0 }
+        float hwd = sp + rp + 26.0 * sc
+        float dx0 = cxm - hwd
+        float dy0 = by2 - dh * 0.5
+        int hv = fsHoverId
+        r.setColor(#101B2FFF)
+        r.fillRoundedRect(dx0, dy0, hwd * 2.0, dh, dh * 0.5)
+        float px1 = cxm - sp
+        float kp = self.fs_press_scale(3)
+        float rsp = rs * kp
+        r.setColor(if hv == 3 then #3B4C70FF else #273148FF)
+        r.fillRoundedRect(px1 - rsp, by2 - rsp, rsp * 2.0, rsp * 2.0, rsp)
+        draw_fs_prev(r, px1, by2, rsp, if hv == 3 then #FFFFFFFF else #D8E2F3FF)
+        fsPrevX = px1
+        fsPrevY = by2
+        fsPrevR = rs
+        float km = self.fs_press_scale(4)
+        float rpm = rp * km
+        r.setColor(if hv == 4 then #5596F8FF else #3F92FFFF)
+        r.fillRoundedRect(cxm - rpm, by2 - rpm, rpm * 2.0, rpm * 2.0, rpm)
+        if playing { draw_fs_pause(r, cxm, by2, rpm, #FFFFFFFF) }
+        else { draw_fs_play(r, cxm, by2, rpm, #FFFFFFFF) }
+        fsPlayX = cxm
+        fsPlayY = by2
+        fsPlayR = rp
+        float px2 = cxm + sp
+        float kn = self.fs_press_scale(5)
+        float rsn = rs * kn
+        r.setColor(if hv == 5 then #3B4C70FF else #273148FF)
+        r.fillRoundedRect(px2 - rsn, by2 - rsn, rsn * 2.0, rsn * 2.0, rsn)
+        draw_fs_next(r, px2, by2, rsn, if hv == 5 then #FFFFFFFF else #D8E2F3FF)
+        fsNextX = px2
+        fsNextY = by2
+        fsNextR = rs
+    }
+
+    func draw_fs_msg(Renderer r, float w, float h) {
+        if fsMsg != "" and _int(times.ms()) < fsMsgUntil {
+            var[float, float](mw, mh) = fsFontMid.measureString(fsMsg)
+            float padX = 24.0
+            float padY = 10.0
+            float bw = mw + padX * 2.0
+            float maxBw = w - 120.0
+            if bw > maxBw { bw = maxBw }
+            float bh = mh + padY * 2.0
+            if bh < 46.0 { bh = 46.0 }
+            float bx = (w - bw) * 0.5
+            float by = fsCtrlTop - 36.0 - bh
+            if by < 24.0 { by = 24.0 }
+            r.setColorFloat(0.025, 0.050, 0.105, 0.86)
+            r.fillRoundedRect(bx, by, bw, bh, bh * 0.5)
+            r.setColor(#5F9BE8FF)
+            r.drawRoundedRect(bx, by, bw, bh, bh * 0.5)
+            r.drawTextCentered(fsFontMid, fsMsg, bx, bw, by + (bh - mh) * 0.5, #F2F6FFFF)
+        }
+    }
+
+    // ★ v12：MV 画面下方的控制条（进度条 + 上一曲 / 暂停继续 / 下一曲 + 换播放源）
+    pri func draw_fs_mv_controls(Renderer r, float x0, float y0, float w, float h) {
+        float sc = fsScale
+        float pos = fsMvPos
+        float dur = fsMvDur
+        float ratio = 0.0
+        if dur > 0.5 { ratio = pos / dur }
+        if fsMvSeeking { ratio = fsMvSeekRatio }
+        if ratio < 0.0 { ratio = 0.0 }
+        if ratio > 1.0 { ratio = 1.0 }
+        float shownPos = pos
+        if fsMvSeeking and dur > 0.5 { shownPos = dur * ratio }
+        float hs = fsHSmall
+        float pad = 18.0 * sc
+        // ---- 上行：时间 + 进度条 + 总时长 ----
+        float py = y0 + 22.0 * sc
+        string tL = self.fmt_time(shownPos)
+        string tR = if dur > 0.5 then self.fmt_time(dur) else "--:--"
+        r.drawText(fsFontSmall, tL, x0 + pad, py - hs * 0.5, #9BB3D4FF)
+        var[float, float](wr2, _hr2) = fsFontSmall.measureString(tR)
+        r.drawText(fsFontSmall, tR, x0 + w - pad - wr2, py - hs * 0.5, #9BB3D4FF)
+        float tw = 46.0 * sc
+        if tw < 38.0 { tw = 38.0 }
+        float bx0 = x0 + pad + tw + 10.0 * sc
+        float bx1 = x0 + w - pad - tw - 10.0 * sc
+        float twd = bx1 - bx0
+        if twd < 60.0 { twd = 60.0 }
+        float th = 4.5 * sc
+        if th < 3.2 { th = 3.2 }
+        bool shov = fsMvSeeking or fsHoverId == 11
+        r.setColor(#1C304DFF)
+        r.fillRoundedRect(bx0, py - th * 0.5, twd, th, th * 0.5)
+        if ratio > 0.0 {
+            float fw = twd * ratio
+            if fw < th { fw = th }
+            r.fillGradientRoundedRect(bx0, py - th * 0.5, fw, th, th * 0.5, #2F7DF6FF, #7CC8FFFF, 1)
+        }
+        float tr = 7.0 * sc
+        if shov { tr = tr + 1.8 * sc }
+        float tx = bx0 + twd * ratio
+        if shov {
+            r.setColorFloat(0.30, 0.61, 0.94, if fsMvSeeking then 0.30 else 0.18)
+            r.fillCircle(tx, py, tr + 7.0 * sc)
+        }
+        r.setColorFloat(0.30, 0.61, 0.94, 0.22)
+        r.fillCircle(tx, py, tr + 3.2 * sc)
+        r.setColor(#F5F8FFFF)
+        r.fillCircle(tx, py, tr)
+        r.setColor(#3F92FFFF)
+        r.fillCircle(tx, py, tr * 0.42)
+        fsMvBarX = bx0
+        fsMvBarY = py - 14.0 * sc
+        fsMvBarW = twd
+        fsMvBarH = 28.0 * sc
+
+        // ---- 下行：上一曲 / 暂停继续 / 下一曲 ----
+        float by = y0 + h - 27.0 * sc
+        float cxm = x0 + w * 0.5
+        float rs = 15.0 * sc
+        if rs < 12.0 { rs = 12.0 }
+        float rp = 20.0 * sc
+        if rp < 16.0 { rp = 16.0 }
+        float sp = 64.0 * sc
+        if sp < 52.0 { sp = 52.0 }
+        int hv = fsHoverId
+        int p1 = #273148FF
+        int p2 = #151B29FF
+        int pb = #3F4C68FF
+        int pi = #D8E2F3FF
+        // 上一曲
+        float px = cxm - sp
+        bool hPrev = hv == 8
+        bool dPrev = fsPressId == 8
+        int a1 = p1
+        int a2 = p2
+        int ab = pb
+        int ai = pi
+        if hPrev { a1 = #3B4C70FF; a2 = #1E2940FF; ab = #8CC2FFE6; ai = #FFFFFFFF }
+        if dPrev { a1 = #101C30FF; a2 = #0B1424FF; ab = #3F92FFFF; ai = #C4DEFFFF }
+        if hPrev and not dPrev {
+            r.setColorFloat(0.45, 0.70, 1.0, 0.13)
+            r.fillCircle(px, by, rs + 5.0 * sc)
+        }
+        r.fillGradientRoundedRect(px - rs, by - rs, rs * 2.0, rs * 2.0, rs, a1, a2, 0)
+        r.setColor(ab)
+        r.drawRoundedRect(px - rs, by - rs, rs * 2.0, rs * 2.0, rs)
+        draw_fs_prev(r, px, by, rs, ai)
+        fsMvPrevX = px
+        fsMvPrevY = by
+        fsMvPrevR = rs
+
+        // 暂停 / 继续（主按钮）
+        bool hPlay = hv == 9
+        bool dPlay = fsPressId == 9
+        if not dPlay {
+            float ga = if hPlay then 0.16 else 0.10
+            r.setColorFloat(0.32, 0.62, 0.96, ga * 0.45)
+            r.fillCircle(cxm, by, rp + (if hPlay then 11.0 else 9.0) * sc)
+            r.setColorFloat(0.32, 0.62, 0.96, ga * 0.75)
+            r.fillCircle(cxm, by, rp + (if hPlay then 7.0 else 5.0) * sc)
+        }
+        int m1 = #63ACFFFF
+        int m2 = #2E6EDEFF
+        int mb = #A9CCFFCC
+        if fsMvPlaying { m1 = #5596F8FF; m2 = #2859C4FF }
+        if hPlay { m1 = #78BCFFFF; m2 = #3A82F2FF; mb = #D6E8FFFF }
+        if dPlay { m1 = #3A7BE8FF; m2 = #2352B4FF; mb = #8FB8FFFF }
+        r.fillGradientRoundedRect(cxm - rp, by - rp, rp * 2.0, rp * 2.0, rp, m1, m2, 0)
+        r.setColorFloat(1.0, 1.0, 1.0, 0.10)
+        r.fillRoundedRect(cxm - rp * 0.50, by - rp * 0.80, rp * 1.00, rp * 0.38, rp * 0.19)
+        r.setColor(mb)
+        r.drawRoundedRect(cxm - rp, by - rp, rp * 2.0, rp * 2.0, rp)
+        if fsMvPlaying {
+            draw_fs_pause(r, cxm, by, rp, #FFFFFFFF)
+        } else {
+            draw_fs_play(r, cxm, by, rp, #FFFFFFFF)
+        }
+        fsMvPlayX = cxm
+        fsMvPlayY = by
+        fsMvPlayR = rp
+
+        // 下一曲
+        float nx = cxm + sp
+        bool hNext = hv == 10
+        bool dNext = fsPressId == 10
+        int b1 = p1
+        int b2 = p2
+        int bb = pb
+        int bi = pi
+        if hNext { b1 = #3B4C70FF; b2 = #1E2940FF; bb = #8CC2FFE6; bi = #FFFFFFFF }
+        if dNext { b1 = #101C30FF; b2 = #0B1424FF; bb = #3F92FFFF; bi = #C4DEFFFF }
+        if hNext and not dNext {
+            r.setColorFloat(0.45, 0.70, 1.0, 0.13)
+            r.fillCircle(nx, by, rs + 5.0 * sc)
+        }
+        r.fillGradientRoundedRect(nx - rs, by - rs, rs * 2.0, rs * 2.0, rs, b1, b2, 0)
+        r.setColor(bb)
+        r.drawRoundedRect(nx - rs, by - rs, rs * 2.0, rs * 2.0, rs)
+        draw_fs_next(r, nx, by, rs, bi)
+        fsMvNextX = nx
+        fsMvNextY = by
+        fsMvNextR = rs
+
+        // ★ v31：右侧「换播放源」药丸按钮（点一次切到下一个备选 MV 播放源）
+        fsMvSrcX = -1.0
+        float sw = 92.0 * sc
+        if sw < 78.0 { sw = 78.0 }
+        float sh = 28.0 * sc
+        if sh < 24.0 { sh = 24.0 }
+        float sx = x0 + w - pad - sw
+        float sMinX = nx + rs + 14.0 * sc
+        if sx < sMinX {
+            sx = sMinX
+            sw = x0 + w - pad - sx
+            if sw < 56.0 { sw = 56.0; sx = x0 + w - pad - sw }
+        }
+        float sy2 = by - sh * 0.5
+        bool hSrc = hv == 12
+        bool dSrc = fsPressId == 12
+        int s1 = #274469FF
+        int s2 = #13223BFF
+        int sb = #42669AFF
+        int si = #E6EDFAFF
+        if hSrc { s1 = #3B6EB3FF; s2 = #1B355CFF; sb = #A8D8FFFF; si = #FFFFFFFF }
+        if dSrc { s1 = #1A3050FF; s2 = #0F1C33FF; sb = #3F92FFFF; si = #C4DEFFFF }
+        r.fillGradientRoundedRect(sx, sy2, sw, sh, sh * 0.5, s1, s2, 0)
+        r.setColor(sb)
+        r.drawRoundedRect(sx, sy2, sw, sh, sh * 0.5)
+        string slbl = "换播放源"
+        if sw < 80.0 { slbl = "换源" }
+        r.drawTextCentered(fsFontSmall, slbl, sx, sw, sy2 + (sh - fsHSmall) * 0.5, si)
+        fsMvSrcX = sx
+        fsMvSrcY = sy2
+        fsMvSrcW = sw
+        fsMvSrcH = sh
+    }
+
+    // 底部控制条：上行（时间 + 进度条 + 时间），下行（上一首 / 播放暂停 / 下一首）
+    //   坐标全部 = 常量 × fsScale ⇒ 小屏大屏比例一致 ✓
+    pri func draw_fs_controls(Renderer r, float w, float h) {
+        float sc = fsScale
+        float bh = fsBarH
+        // 底条：竖向渐变（上略亮 → 下更深）+ 顶部渐变细线（比纯黑平涂有层次 ✓）
+        float y0 = h - bh
+        r.fillGradientRect(0.0, y0, w, bh, #131828FF, #070910FF, 0)
+        r.fillGradientRect(0.0, y0, w, 1.0, #29466FFF, #161C2AFF, 1)
+        // 播放状态
+        float pos = 0.0
+        float dur = 0.0
+        bool playing = false
+        if p is Player => q {
+            dur = q.duration()
+            pos = q.position()
+            playing = q.playing
+        }
+        float ratio = 0.0
+        if dur > 0.5 { ratio = pos / dur }
+        if fsSeeking { ratio = fsSeekRatio }
+        if ratio < 0.0 { ratio = 0.0 }
+        if ratio > 1.0 { ratio = 1.0 }
+        float shownPos = pos
+        if fsSeeking and dur > 0.5 { shownPos = dur * ratio }
+        float hs = fsHSmall
+        // ---- 上行：进度条 ----
+        float py = y0 + bh * 0.30
+        float sidePad = 28.0 * sc
+        string tL = self.fmt_time(shownPos)
+        string tR = self.fmt_time(dur)
+        r.drawText(fsFontSmall, tL, sidePad, py - hs * 0.5, #9BB3D4FF)
+        var[float, float](wr2, _hr2) = fsFontSmall.measureString(tR)
+        r.drawText(fsFontSmall, tR, w - sidePad - wr2, py - hs * 0.5, #9BB3D4FF)
+        float tw = 58.0 * sc
+        if tw < 44.0 { tw = 44.0 }
+        float x0 = sidePad + tw + 14.0 * sc
+        float x1 = w - sidePad - tw - 14.0 * sc
+        float twd = x1 - x0
+        if twd < 80.0 { twd = 80.0 }
+        float th = 5.0 * sc
+        if th < 3.5 { th = 3.5 }
+        // 悬停/拖动判定（滑块放大 + 光晕 ✓）
+        bool shov = fsSeeking or (fsSeekW > 1.0 and self.hit_rect(fsMouseX, fsMouseY, x0 - 10.0 * sc, py - 14.0 * sc, twd + 20.0 * sc, 28.0 * sc))
+        // 轨道（带一点内凹深色）
+        r.setColor(#1C304DFF)
+        r.fillRoundedRect(x0, py - th * 0.5, twd, th, th * 0.5)
+        self.draw_fs_buffered(r, x0, py, twd, th, dur)
+        // 已播：左深右亮的渐变（比单色亮条更通透 ✓）
+        if ratio > 0.0 {
+            float fw = twd * ratio
+            if fw < th { fw = th }
+            r.fillGradientRoundedRect(x0, py - th * 0.5, fw, th, th * 0.5, #2F7DF6FF, #7CC8FFFF, 1)
+        }
+        // 滑块：外圈柔光 + 白芯 + 蓝点（悬停/拖动时变大 ✓）
+        float tr = 8.0 * sc
+        if shov { tr = tr + 2.2 * sc }
+        float tx = x0 + twd * ratio
+        if shov {
+            r.setColorFloat(0.30, 0.61, 0.94, if fsSeeking then 0.30 else 0.18)
+            r.fillCircle(tx, py, tr + 8.0 * sc)
+        }
+        r.setColorFloat(0.30, 0.61, 0.94, 0.22)
+        r.fillCircle(tx, py, tr + 3.2 * sc)
+        r.setColor(#F5F8FFFF)
+        r.fillCircle(tx, py, tr)
+        r.setColor(#3F92FFFF)
+        r.fillCircle(tx, py, tr * 0.42)
+        // 进度条命中区（窗口坐标；比视觉轨道大一圈好抓 ✓）
+        fsSeekX = x0
+        fsSeekY = py - 16.0 * sc
+        fsSeekW = twd
+        fsSeekH = 32.0 * sc
+        // ---- 下行：玻璃底座 + 三颗圆按钮（悬停/按下有反馈 ✓）----
+        float by2 = y0 + bh * 0.70
+        float rp = 27.0 * sc
+        if rp < 22.0 { rp = 22.0 }
+        float rs = 19.0 * sc
+        if rs < 15.0 { rs = 15.0 }
+        float sp = 88.0 * sc
+        if sp < 76.0 { sp = 76.0 }
+        float cxm = w * 0.5
+        float dh = 62.0 * sc
+        if dh < 50.0 { dh = 50.0 }
+        float hwd = sp + rp + 26.0 * sc
+        float dw = hwd * 2.0
+        float dx0 = cxm - hwd
+        float dy0 = by2 - dh * 0.5
+        int hv = fsHoverId
+        // 底座柔和投影（悬空感）
+        r.setColorFloat(0.0, 0.0, 0.0, 0.38)
+        r.fillRoundedRect(dx0 + 4.0 * sc, dy0 + 3.0 * sc, dw - 8.0 * sc, dh, dh * 0.5)
+        // 玻璃底座：深色渐变 + 细描边 + 顶部一抹高光
+        r.fillGradientRoundedRect(dx0, dy0, dw, dh, dh * 0.5, #17263DFF, #0B1322FF, 0)
+        r.setColor(#2A446BFF)
+        r.drawRoundedRect(dx0, dy0, dw, dh, dh * 0.5)
+        r.setColorFloat(1.0, 1.0, 1.0, 0.05)
+        r.fillRoundedRect(dx0 + dh * 0.5, dy0 + 1.5 * sc, dw - dh, 1.0 * sc, 0.5 * sc)
+
+        // 上一首
+        float px1 = cxm - sp
+        bool hPrev = hv == 3
+        bool dPrev = fsPressId == 3
+        if hPrev and not dPrev {
+            r.setColorFloat(0.45, 0.70, 1.0, 0.13)
+            r.fillRoundedRect(px1 - rs - 5.0 * sc, by2 - rs - 5.0 * sc, (rs + 5.0 * sc) * 2.0, (rs + 5.0 * sc) * 2.0, rs + 5.0 * sc)
+        }
+        int p1 = #273148FF
+        int p2 = #151B29FF
+        int pb = #3F4C68FF
+        int pi = #D8E2F3FF
+        if hPrev { p1 = #3B4C70FF; p2 = #1E2940FF; pb = #8CC2FFE6; pi = #FFFFFFFF }
+        if dPrev { p1 = #101C30FF; p2 = #0B1424FF; pb = #3F92FFFF; pi = #C4DEFFFF }
+        r.fillGradientRoundedRect(px1 - rs, by2 - rs, rs * 2.0, rs * 2.0, rs, p1, p2, 0)
+        r.setColor(pb)
+        r.drawRoundedRect(px1 - rs, by2 - rs, rs * 2.0, rs * 2.0, rs)
+        draw_fs_prev(r, px1, by2, rs, pi)
+        fsPrevX = px1
+        fsPrevY = by2
+        fsPrevR = rs
+
+        // 播放 / 暂停（主按钮：蓝色渐变 + 外发光 + 顶部玻璃高光）
+        bool hPlay = hv == 4
+        bool dPlay = fsPressId == 4
+        if not dPlay {
+            float ga = if hPlay then 0.16 else 0.10
+            r.setColorFloat(0.32, 0.62, 0.96, ga * 0.45)
+            r.fillCircle(cxm, by2, rp + (if hPlay then 15.0 else 12.0) * sc)
+            r.setColorFloat(0.32, 0.62, 0.96, ga * 0.75)
+            r.fillCircle(cxm, by2, rp + (if hPlay then 9.0 else 7.0) * sc)
+        }
+        int m1 = #63ACFFFF
+        int m2 = #2E6EDEFF
+        int mb = #A9CCFFCC
+        if playing { m1 = #5596F8FF; m2 = #2859C4FF }
+        if hPlay { m1 = #78BCFFFF; m2 = #3A82F2FF; mb = #D6E8FFFF }
+        if dPlay { m1 = #3A7BE8FF; m2 = #2352B4FF; mb = #8FB8FFFF }
+        r.fillGradientRoundedRect(cxm - rp, by2 - rp, rp * 2.0, rp * 2.0, rp, m1, m2, 0)
+        r.setColorFloat(1.0, 1.0, 1.0, 0.10)
+        r.fillRoundedRect(cxm - rp * 0.50, by2 - rp * 0.80, rp * 1.00, rp * 0.38, rp * 0.19)
+        r.setColor(mb)
+        r.drawRoundedRect(cxm - rp, by2 - rp, rp * 2.0, rp * 2.0, rp)
+        if playing {
+            draw_fs_pause(r, cxm, by2, rp, #FFFFFFFF)
+        } else {
+            draw_fs_play(r, cxm, by2, rp, #FFFFFFFF)
+        }
+        fsPlayX = cxm
+        fsPlayY = by2
+        fsPlayR = rp
+
+        // 下一首
+        float px2 = cxm + sp
+        bool hNext = hv == 5
+        bool dNext = fsPressId == 5
+        if hNext and not dNext {
+            r.setColorFloat(0.45, 0.70, 1.0, 0.13)
+            r.fillRoundedRect(px2 - rs - 5.0 * sc, by2 - rs - 5.0 * sc, (rs + 5.0 * sc) * 2.0, (rs + 5.0 * sc) * 2.0, rs + 5.0 * sc)
+        }
+        int n1 = #273148FF
+        int n2 = #151B29FF
+        int nb = #3F4C68FF
+        int ni = #D8E2F3FF
+        if hNext { n1 = #3B4C70FF; n2 = #1E2940FF; nb = #8CC2FFE6; ni = #FFFFFFFF }
+        if dNext { n1 = #101C30FF; n2 = #0B1424FF; nb = #3F92FFFF; ni = #C4DEFFFF }
+        r.fillGradientRoundedRect(px2 - rs, by2 - rs, rs * 2.0, rs * 2.0, rs, n1, n2, 0)
+        r.setColor(nb)
+        r.drawRoundedRect(px2 - rs, by2 - rs, rs * 2.0, rs * 2.0, rs)
+        draw_fs_next(r, px2, by2, rs, ni)
+        fsNextX = px2
+        fsNextY = by2
+        fsNextR = rs
+    }
+
+    // ★ 2026-12-25：图标全部改抗锯齿几何（fillTri / drawTriangleC / 圆角条）—— 旧版 21 条横条拼的三角
+    //   边缘发毛、尖角发钝，正是"看着糙"的主因 ✓ 颜色统一由调用方传进来（悬停/按下会变 ✓）
+    pri func fs_tri_c(Renderer r, float x0, float y0, float x1, float y1, float x2, float y2, int c) {
+        r.fillTri(x0, y0, x1, y1, x2, y2, _int((c >> 16) & 0xFF), _int((c >> 8) & 0xFF), _int(c & 0xFF), _int((c >> 24) & 0xFF))
+    }
+
+    // 播放图标：右向圆润三角（AA；整体右移一点做视觉居中 ✓）
+    pri func draw_fs_play(Renderer r, float cx, float cy, float rp, int ic) {
+        float s2 = rp * 0.42
+        r.drawTriangleC(cx + s2 * 0.26, cy, s2, 90.0, ic)
+    }
+
+    // 上一首图标：左竖条 + 左向三角（整体包围盒 [-0.94u, +0.92u] ⇒ 视觉居中 ✓）
+    pri func draw_fs_prev(Renderer r, float cx, float cy, float rs, int ic) {
+        float u = rs * 0.62
+        float bw = u * 0.28
+        if bw < 2.4 { bw = 2.4 }
+        float bh2 = u * 1.04
+        r.setColor(ic)
+        r.fillRoundedRect(cx - u * 0.94, cy - bh2 * 0.5, bw, bh2, bw * 0.5)
+        fs_tri_c(r, cx - u * 0.54, cy, cx + u * 0.92, cy - u * 0.80, cx + u * 0.92, cy + u * 0.80, ic)
+    }
+
+    // 下一首图标：右向三角 + 右竖条（上一首的镜像 ✓）
+    pri func draw_fs_next(Renderer r, float cx, float cy, float rs, int ic) {
+        float u = rs * 0.62
+        float bw = u * 0.28
+        if bw < 2.4 { bw = 2.4 }
+        float bh2 = u * 1.04
+        r.setColor(ic)
+        r.fillRoundedRect(cx + u * 0.94 - bw, cy - bh2 * 0.5, bw, bh2, bw * 0.5)
+        fs_tri_c(r, cx + u * 0.54, cy, cx - u * 0.92, cy - u * 0.80, cx - u * 0.92, cy + u * 0.80, ic)
+    }
+
+    // 暂停图标：两根圆角竖条（宽度/间距按主按钮半径走 ⇒ 大屏小屏比例一致 ✓）
+    pri func draw_fs_pause(Renderer r, float cx, float cy, float rp, int ic) {
+        float bw2 = rp * 0.20
+        if bw2 < 2.6 { bw2 = 2.6 }
+        float bh2 = rp * 0.70
+        float gap = rp * 0.15
+        r.setColor(ic)
+        r.fillRoundedRect(cx - gap * 0.5 - bw2, cy - bh2 * 0.5, bw2, bh2, bw2 * 0.38)
+        r.fillRoundedRect(cx + gap * 0.5, cy - bh2 * 0.5, bw2, bh2, bw2 * 0.38)
+    }
+
+    // 全屏里点到的坐标 (mx,my) 是不是在当前这颗按钮矩形里（按上一帧存下的药丸位置命中 ✓）
+    func draw_bg_rounded_clip(Renderer r, Ptr[u8] tex, float dx, float dy, float dw, float dh, float sx, float sy, float sw, float sh, float rad) {
+        if tex == null or dw <= 1.0 or dh <= 1.0 { return }
+        if rad < 1.0 or dw <= rad * 2.0 or dh <= rad * 2.0 {
+            r.drawTextureFromTo(tex, sx, sy, sw, sh, dx, dy, dw, dh)
+            return
+        }
+        int rows = _int(rad)
+        if rows < 1 { rows = 1 }
+        if rows > 48 { rows = 48 }
+        SDL_Rect cr = SDL_Rect.malloc()
+        // 中段整条一次画
+        float mh = dh - _float(rows) * 2.0
+        if mh > 0.0 {
+            cr.x = _int(dx)
+            cr.y = _int(dy + _float(rows))
+            cr.w = _int(dw) + 1
+            cr.h = _int(mh) + 1
+            r.pushClipRect(cr.to_ptr())
+            r.drawTextureFromTo(tex, sx, sy, sw, sh, dx, dy, dw, dh)
+            r.popClipRect()
+        }
+        // 上下圆角带：逐行按圆弧内缩裁剪
+        int i = 0
+        while i < rows {
+            float cy = _float(i) + 0.5
+            float dd = rad - cy
+            float q = rad * rad - dd * dd
+            if q < 0.0 { q = 0.0 }
+            float inset = rad - maths.sqrt(q)
+            if inset < 0.0 { inset = 0.0 }
+            cr.x = _int(dx + inset)
+            cr.w = _int(dw - inset * 2.0) + 1
+            cr.h = 1
+            cr.y = _int(dy + _float(i))
+            r.pushClipRect(cr.to_ptr())
+            r.drawTextureFromTo(tex, sx, sy, sw, sh, dx, dy, dw, dh)
+            r.popClipRect()
+            cr.y = _int(dy + dh - _float(i) - 1.0)
+            r.pushClipRect(cr.to_ptr())
+            r.drawTextureFromTo(tex, sx, sy, sw, sh, dx, dy, dw, dh)
+            r.popClipRect()
+            i = i + 1
+        }
+        cr.free()
+    }
+
+func draw_lyrics(Renderer r, float ox, float oy, float cw, float ch) {
+        if cw < 60.0 or ch < 60.0 { return }
+        int n = 0
+        if p is Player => q { n = q.lyric_count() }
+        bool lrcBgOn = false
+        // ★ 2026-12-29：歌词浮层底部预留进度条高度（浮层尺寸不变 ⇒ 不影响外部布局）
+        float bodyH = ch
+        if not fsMode { bodyH = ch - pbdef.LRC_SEEK_H }
+        lrcPanelBg = false
+        if not fsMode {
+            // ★ v25：歌词浮层卡片随主题（深色墨蓝玻璃 / 浅色雾白卡片 + 细描边；全屏分支保持深色）
+            r.setColor(ui.lyric_card())
+            r.fillRoundedRect(ox, oy, cw, ch, 12.0)
+            // ★ v26：小窗播放时也显示背景图（复用全屏同一套图库/轮播；无歌词/无图/加载失败回退纯色卡片）
+            bool hasTrack = false
+            if p is Player => qt { if qt.count() > 0 { hasTrack = true } }
+            if n > 0 and hasTrack and fsBgPath != "" {
+                ensure_fs_bg_tex(r)
+                if fsBgTex != null {
+                    var[float, float](iw, ih) = r.getTextureSize(fsBgTex)
+                    if iw > 1.0 and ih > 1.0 {
+                        float want = cw / ch
+                        float cur = iw / ih
+                        float sw = iw
+                        float sh = ih
+                        float sx = 0.0
+                        float sy = 0.0
+                        if cur > want {
+                            sw = ih * want
+                            sx = (iw - sw) * 0.5
+                        } else {
+                            sh = iw / want
+                            sy = (ih - sh) * 0.5
+                        }
+                        r.setTextureAlpha(fsBgTex, 255)
+                        draw_bg_rounded_clip(r, fsBgTex, ox, oy, cw, ch, sx, sy, sw, sh, 12.0)
+                        lrcBgOn = true
+                        // 压暗 + 纵向渐变（上透亮看得到图、下压沉衬底）：图看得清、歌词也压得住
+                        r.setColorFloat(0.016, 0.031, 0.071, 0.36)
+                        r.fillRoundedRect(ox, oy, cw, ch, 12.0)
+                        r.fillGradientRoundedRect(ox, oy, cw, ch, 12.0, #050A1438, #03060DD6, 0)
+                    }
+                }
+            }
+            lrcPanelBg = lrcBgOn
+            // 描边画在最上层（有图时保留玻璃轮廓）
+            if lrcBgOn { r.setColor(ui.lyric_bg_border()) }
+            else { r.setColor(ui.lyric_border()) }
+            r.drawRoundedRect(ox + 0.5, oy + 0.5, cw - 1.0, ch - 1.0, 12.0)
+        }
+        pinX = -1.0
+        pinY = -1.0
+        fsEntryX = -1.0
+        fsEntryY = -1.0
+        pillBackX = -1.0
+        pillBackY = -1.0
+        pillFetchX = -1.0
+        pillFetchY = -1.0
+        if n <= 0 {
+            // ★ v17：缺歌词时由宿主后台自动搜索，这里只显示状态、不再画"立即下载歌词"按钮
+            bool searching = lrcAutoState == "searching"
+            if fsMode {
+                r.drawTextCentered(fsFontMid, if searching then "正在自动搜索歌词…" else "暂无歌词", ox, cw, oy + ch * 0.5 - 10.0, #9CB3D3FF)
+                r.drawTextCentered(fsFontSmall, if searching then "找到后会自动显示" else "可以稍后再试", ox, cw, oy + ch * 0.5 + 28.0, #7189ACFF)
+                return
+            }
+            r.drawTextCentered(lrcFontMid, if searching then "正在自动搜索歌词…" else "暂无歌词", ox, cw, oy + bodyH * 0.5 - 14.0, ui.lyric_empty_cur())
+            r.drawTextCentered(lrcFontSmall, if searching then "找到后会自动显示" else "可以稍后再试", ox, cw, oy + bodyH * 0.5 + 16.0, ui.lyric_empty_sub())
+            return
+        }
+        // 浮层刚开、或 tick 还没轮到 ⇒ 就地补算一次（不然会画成空白 ✗）
+        if lrcRowText.len() == 0 {
+            if p is Player => q2 { rebuild_lrc_window(q2) }
+        }
+        int cur = lastLrcLine
+        if cur < 0 { cur = 0 }
+        float rowH = row_px()
+        Font fb = f_big()
+        Font fm = f_mid()
+        Font fs = f_small()
+        Font fl = if fsMode then fsFontFar else f_small()   // 远处歌词：全屏里用 1.5 倍字号 ✓
+        float hb = h_big()
+        float hm = h_mid()
+        float hs = h_small()
+        float hl = if fsMode then fsHFar else h_small()
+        float centerY = oy + bodyH * 0.50
+        float smoothRows = 0.0
+        if lrcCurRows > 0 { smoothRows = lrcSmooth / _float(lrcCurRows) }
+        //   ⚠ 末尾那项是 ⑫ 换歌滑入：从下方 18px 处升上来（`lrcSlide` 0→1 ✓ 约 0.3 秒 ✓）
+        float shift = (lrcCurRow + smoothRows - lrcWheel) * rowH - (1.0 - lrcSlide) * 18.0
+        // ---- ④ 当前句：**只留左缘细竖条** ----
+        if not lrcUntimed and not fsMode {
+            float rowsC = lrcCurRow + (_float(lrcCurRows) - 1.0) * 0.5
+            float bandH = _float(lrcCurRows) * rowH - 6.0
+            float bandTop = centerY + rowsC * rowH - shift - bandH * 0.5
+            float a = lrcFade
+            r.setColor(ui.lyric_bar_of(lrcBgOn, a))
+            float barW = 3.0
+            if fsMode { barW = 4.0 }
+            r.fillRoundedRect(ox + 10.0, bandTop + 6.0, barW, bandH - 12.0, barW * 0.5)
+        }
+        // ---- ②③④ 逐"文本行"画字 ----
+        float sungF = 0.0
+        if p is Player => q3 { sungF = q3.lyric_sung() }
+        int charsBefore = 0
+        int ri = 0
+        while ri < lrcRowText.len() {
+            float y = centerY + _float(ri) * rowH - shift
+            if y > oy - 32.0 and y < oy + bodyH + 32.0 {
+                string tx = lrcRowText[ri]
+                int li = lrcRowLine[ri]
+                int dist = li - cur
+                if dist < 0 { dist = -dist }
+                if dist == 0 {
+                    // 当前句：先整行画"未唱"灰蓝，再用裁剪盖"已唱"亮白（同一 x ✓ 字形一致 ✓）
+                    var[float, float](w0, _h0) = fb.measureString(tx)
+                    float tx0 = ox + (cw - w0) * 0.5
+                    float y0 = y - hb * 0.5
+                    r.drawText(fb, tx, tx0, y0, ui.lyric_cur_wait_of(fsMode or lrcBgOn))
+                    int rch = tx.len()
+                    if rch > 0 {
+                        float here = sungF - _float(charsBefore)
+                        if here > _float(rch) { here = _float(rch) }
+                        if here > 0.0 {
+                            float wx = w0 * (here / _float(rch))
+                            if wx < 1.0 { wx = 1.0 }
+                            SDL_Rect rc2 = SDL_Rect.malloc()
+                            rc2.x = _int(tx0)
+                            rc2.y = _int(oy)
+                            rc2.w = _int(wx + 1.0)
+                            rc2.h = _int(bodyH)
+                            r.pushClipRect(rc2.to_ptr())
+                            r.drawText(fb, tx, tx0, y0, ui.lyric_cur_sung_of(fsMode or lrcBgOn))
+                            r.popClipRect()
+                            rc2.free()
+                        }
+                    }
+                    charsBefore = charsBefore + rch
+                } eif dist == 1 {
+                    r.drawTextCentered(fm, tx, ox, cw, y - hm * 0.5, ui.lyric_next_of(fsMode or lrcBgOn))
+                } else {
+                    r.drawTextCentered(fl, tx, ox, cw, y - hl * 0.5, ui.lyric_far_of(fsMode or lrcBgOn))
+                }
+            }
+            ri = ri + 1
+        }
+        // ---- ⑤ 上下渐隐带（用底色叠出来 ⇒ 句子是淡出不是硬切 ✓；底色随浮层/全屏变）----
+        int k = 0
+        while k < 5 {
+            float fa = 0.92 - _float(k) * 0.185
+            if fsMode or lrcBgOn { r.setColorFloat(pbdef.FS_BG_R, pbdef.FS_BG_G, pbdef.FS_BG_B, fa) }
+            else { r.setColor(ui.lyric_fade(fa)) }
+            r.fillRect(ox + 1.0, oy + 1.0 + _float(k) * 5.0, cw - 2.0, 5.0)
+            r.fillRect(ox + 1.0, oy + bodyH - 6.0 - _float(k) * 5.0, cw - 2.0, 5.0)
+            k = k + 1
+        }
+        // ---- ⑥ 手翻走了 ⇒ 给一颗"回到当前句"（画在渐隐带**之后** ✓ 免得被压暗 ✗）----
+        if lrcWheel > 2.0 or lrcWheel < -2.0 {
+            float bw2 = 104.0
+            float bh2 = 26.0
+            float bx2 = ox + cw - bw2 - 12.0
+            float by2 = oy + bodyH - bh2 - 10.0
+            r.setColor(ui.lyric_back_bg_of(lrcBgOn))
+            r.fillRoundedRect(bx2, by2, bw2, bh2, 13.0)
+            string pillTx = "回到当前句"
+            if lrcUntimed { pillTx = "回到开头" }
+            r.drawTextCentered(fs, pillTx, bx2, bw2, by2 + (bh2 - hs) * 0.5, ui.lyric_back_tx_of(lrcBgOn))
+            pillBackX = bx2 - ox
+            pillBackY = by2 - oy
+        }
+        // ---- ⑧ 右侧"整首位置"细指示 ----
+        float dur = 0.0
+        float posL = 0.0
+        if p is Player => q5 {
+            dur = q5.duration()
+            posL = q5.position()
+        }
+        if dur > 0.5 {
+            float pw = 4.0
+            float pxx = ox + cw - 10.0
+            float pyt = oy + 14.0
+            float ph = bodyH - 28.0
+            r.setColor(ui.lyric_right_track_of(lrcBgOn))
+            r.fillRoundedRect(pxx, pyt, pw, ph, 2.0)
+            float pr = posL / dur
+            if pr > 1.0 { pr = 1.0 }
+            if pr < 0.0 { pr = 0.0 }
+            r.setColor(ui.lyric_right_fill_of(lrcBgOn))
+            r.fillRoundedRect(pxx, pyt, pw, ph * pr, 2.0)
+        }
+        // ---- ⑦ 空档提示（顶部居中；画在渐隐带**之后** ✓ 免得被压暗 ✗）----
+        if lrcStage != "" {
+            r.drawTextCentered(fs, lrcStage, ox, cw, oy + 7.0, ui.lyric_stage_of(fsMode or lrcBgOn))
+        }
+        // ---- ⑬ 浮层的两颗药丸（右上角：全屏 / 固定）—— 全屏里不画（那两枚在 draw_fs 里 ✓）----
+        if fsMode { return }
+        float pw3 = 52.0
+        float ph3 = 22.0
+        float px3 = ox + cw - pw3 - 12.0
+        float py3 = oy + 7.0
+        // 「全屏」在「固定」左边 6px 处（先画它 ⇒ 固定那颗仍在最右 ✓）
+        float px4 = px3 - pw3 - 6.0
+        r.setColor(ui.lyric_btn_bg_of(lrcBgOn))
+        r.fillRoundedRect(px4, py3, pw3, ph3, 11.0)
+        r.drawTextCentered(fs, "全屏", px4, pw3, py3 + (ph3 - hs) * 0.5, ui.lyric_btn_tx_of(lrcBgOn))
+        fsEntryX = px4 - ox
+        fsEntryY = py3 - oy
+        if lrcPinned {
+            r.setColor(ui.lyric_btn_bg_of(lrcBgOn))
+            r.fillRoundedRect(px3, py3, pw3, ph3, 11.0)
+            r.drawTextCentered(fs, "已固定", px3, pw3, py3 + (ph3 - hs) * 0.5, ui.lyric_btn_tx_of(lrcBgOn))
+        } else {
+            r.setColor(ui.lyric_pin_off_bg_of(lrcBgOn))
+            r.fillRoundedRect(px3, py3, pw3, ph3, 11.0)
+            r.drawTextCentered(fs, "固定", px3, pw3, py3 + (ph3 - hs) * 0.5, ui.lyric_pin_off_tx_of(lrcBgOn))
+        }
+        pinX = px3 - ox
+        pinY = py3 - oy
+    }
+
+    // ★ 2026-12-29：歌词浮层底部可拖动进度条（位置：浮层底部预留条；范围/口径与全屏进度条一致 0..1）
+    //   · 拖动中只更新预览比例 + 气泡（时间/状态），松手才真正 seek（同全屏交互 ✓）
+    //   · 命中区/时间/滑块全部画在浮层画布内，不改浮层尺寸与外部布局 ✓
+    func draw_lrc_seek(Renderer r, float ox, float oy, float cw, float ch) {
+        if fsMode { return }
+        float padX = 14.0
+        float barY = oy + ch - 15.0
+        float pos = 0.0
+        float dur = 0.0
+        bool playing = false
+        bool waiting = false
+        bool streaming = false
+        if p is Player => q {
+            pos = q.position()
+            dur = q.duration()
+            playing = q.playing
+            waiting = q.is_waiting()
+            streaming = q.is_streaming()
+        }
+        float ratio = 0.0
+        if dur > 0.5 { ratio = pos / dur }
+        if lrcSeeking { ratio = lrcSeekRatio }
+        if ratio < 0.0 { ratio = 0.0 }
+        if ratio > 1.0 { ratio = 1.0 }
+        float shownPos = pos
+        if lrcSeeking and dur > 0.5 { shownPos = dur * ratio }
+        string tL = self.fmt_time(shownPos)
+        string tR = self.fmt_time(dur)
+        float tw = 34.0
+        float x0 = ox + padX + tw
+        float x1 = ox + cw - padX - tw - 4.0
+        float twd = x1 - x0
+        if twd < 60.0 { twd = 60.0 }
+        float th = 4.0
+        int tx = ui.lyric_seek_tx_of(lrcPanelBg)
+        r.drawText(lrcFontSmall, tL, ox + padX, barY - lrcHSmall * 0.5, tx)
+        var[float, float](wr2, _hr2) = lrcFontSmall.measureString(tR)
+        r.drawText(lrcFontSmall, tR, ox + cw - padX - wr2, barY - lrcHSmall * 0.5, tx)
+        // 轨道
+        r.setColor(ui.lyric_right_track_of(lrcPanelBg))
+        r.fillRoundedRect(x0, barY - th * 0.5, twd, th, th * 0.5)
+        // 边下边播：已缓冲但未播的区间淡淡标出来
+        if streaming and dur > 0.5 {
+            float bf = 1.0
+            if p is Player => qb {
+                if qb.is_streaming() and not qb.streamDone { bf = qb.avail_seconds() / dur }
+            }
+            if bf > ratio and bf < 0.995 {
+                r.setColorFloat(1.0, 1.0, 1.0, 0.16)
+                r.fillRoundedRect(x0 + twd * ratio, barY - th * 0.5, twd * (bf - ratio), th, th * 0.5)
+            }
+        }
+        if ratio > 0.0 {
+            float fw = twd * ratio
+            if fw < th { fw = th }
+            r.setColor(ui.lyric_right_fill_of(lrcPanelBg))
+            r.fillRoundedRect(x0, barY - th * 0.5, fw, th, th * 0.5)
+        }
+        // 滑块（悬停/拖动放大 + 柔光）
+        float kx = x0 + twd * ratio
+        float kr = 5.2
+        if lrcSeeking or lrcSeekHover { kr = 7.0 }
+        if lrcSeeking or lrcSeekHover {
+            r.setColorFloat(0.30, 0.61, 0.94, 0.26)
+            r.fillCircle(kx, barY, kr + 5.0)
+        }
+        r.setColor(#F5F8FFFF)
+        r.fillCircle(kx, barY, kr)
+        r.setColor(#3F92FFFF)
+        r.fillCircle(kx, barY, kr * 0.42)
+        // 命中区（比视觉轨道高，好抓；存**画布内坐标** ⇒ 与 Canvas 回调的 lx/ly 同口径 ✓）
+        lrcSeekX = x0 - ox
+        lrcSeekY = barY - 12.0 - oy
+        lrcSeekW = twd
+        lrcSeekH = 24.0
+        // 拖动中气泡：当前预览时间 / 总时长 · 播放状态
+        if lrcSeeking {
+            string st = "已暂停"
+            if waiting { st = "缓冲中…" }
+            eif playing { st = "播放中" }
+            string tip = tL + " / " + tR + " · " + st
+            var[float, float](mw, mh) = lrcFontSmall.measureString(tip)
+            float bw2 = mw + 20.0
+            float bh2 = mh + 10.0
+            float bx2 = kx - bw2 * 0.5
+            if bx2 < ox + 6.0 { bx2 = ox + 6.0 }
+            if bx2 + bw2 > ox + cw - 6.0 { bx2 = ox + cw - 6.0 - bw2 }
+            float by2 = barY - 16.0 - bh2
+            if by2 < oy + 4.0 { by2 = oy + 4.0 }
+            r.setColorFloat(0.03, 0.06, 0.12, 0.92)
+            r.fillRoundedRect(bx2, by2, bw2, bh2, bh2 * 0.5)
+            r.setColor(#5F9BE8FF)
+            r.drawRoundedRect(bx2, by2, bw2, bh2, bh2 * 0.5)
+            r.drawTextCentered(lrcFontSmall, tip, bx2, bw2, by2 + (bh2 - mh) * 0.5, #F2F6FFFF)
+        }
+    }
+
+    func jump_lyric(float ly) {
+        int n = 0
+        if p is Player => q { n = q.lyric_count() }
+        if n <= 0 { return }
+        if lrcRowText.len() == 0 { return }
+        float viewH = lrcView.get_h()
+        if fsMode { viewH = fsCtrlTop }      // ★ 全屏：歌词区高（窗口高 − 底部控制条 ✓）
+        eif not fsMode { viewH = viewH - pbdef.LRC_SEEK_H }   // ★ 2026-12-29：浮层底部留给进度条
+        float centerY = viewH * 0.50
+        float rowH = row_px()
+        float smoothRows = 0.0
+        if lrcCurRows > 0 { smoothRows = lrcSmooth / _float(lrcCurRows) }
+        float shift = (lrcCurRow + smoothRows - lrcWheel) * rowH - (1.0 - lrcSlide) * 18.0
+        // 反解"第几个**文本行**"：y = centerY + ri*ROW - shift ⇒ ri = (y - centerY + shift)/ROW
+        int ri = _int((ly - centerY + shift) / rowH + 0.5)
+        if ri < 0 or ri >= lrcRowLine.len() { return }
+        int idx = lrcRowLine[ri]                 // 该文本行属于哪一句 ✓（折行也准 ✓）
+        if idx < 0 or idx >= n { return }
+        if p is Player => q2 {
+            float t = q2.lyric_time(idx)
+            if t >= 0.0 {
+                if q2.can_seek() {
+                    if q2.seek_seconds(t) {
+                        hostLbl?.set_text("跳到第 " + _str(idx + 1) + " 句（" + self.fmt_time(t) + "）")
+                    }
+                } else {
+                    hostLbl?.set_text("先播一首，再点歌词跳")
+                }
+            }
+        }
+        SDL3.markFrameRedraw()
+    }
+
+    // ==================== 每 120ms（主界面定时器调 ✓）====================
+    func fs_toast(string msg, int ms) {
+        if fsMode {
+            fs_flash(msg, ms)
+            SDL3.markFrameRedraw()
+        }
+    }
+}

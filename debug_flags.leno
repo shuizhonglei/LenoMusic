@@ -1,0 +1,5 @@
+// debug_flags.leno — 构建期功能开关（★ v29）
+//   ENABLE_DEBUG_HOOKS = false：发布版默认关闭；LenoLang 常量折叠会把调试分支、
+//   仅被调试分支引用的函数与字符串字面量整体从 .lenb 剪掉，避免 DSHOT/DAUTO/DTHEME_SYS
+//   等自检钩子与日志进入发布包。需要本地跑无头自检时，仅在临时副本中改为 true。
+export const bool ENABLE_DEBUG_HOOKS = false

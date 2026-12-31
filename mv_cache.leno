@@ -1,0 +1,281 @@
+// mv_cache.leno — MV 预加载缓存（收藏列表里歌曲的「已解析好的 MV」持久化）
+//
+// 目的（2026-12-27 用户要求）：
+//   收藏列表里的歌在后台自动搜索 + 解析出最优 MV 直链并探测时长，存到本地缓存；
+//   用户点「播放 MV」时直接命中缓存开播（或直接提示暂无 MV），不再等十几秒的联网搜索。
+//
+// 存放位置（与收藏/设置同目录）：
+//   Windows    ：%APPDATA%\LenoMusicDl\mv_preload.json
+//   Linux/macOS：$XDG_CONFIG_HOME（或 ~/.config）/LenoMusicDl/mv_preload.json
+//
+// ★ v30：每条记录统一为具名结构体 `MvCacheEntry`（不再使用 11 段数组行 / 下标常量）。
+//   JSON 落盘为 v2 具名对象数组；读取时仍兼容旧 v1 的 11 段数组记录（旧缓存文件可无缝升级）。
+//
+// ⚠ 直链会过期：命中缓存只在 HIT_TTL（30 分钟）内有效；「暂无 MV」结果缓存 MISS_TTL（6 小时），
+//   避免频繁重复搜同一首没 MV 的歌，同时过几小时会再确认一次 ✓
+import dirs
+import files
+import jsons
+import strings
+import times
+import "./store_io.leno" as sio   // ★ 2026-12-28：原子写 / 读回退 .bak
+import "./store_paths.leno" as store_paths   // ★ 2026-12-28：配置目录单一实现
+
+// 一条 MV 预加载缓存
+export struct MvCacheEntry {
+    string key = ""          // 规范化键：norm(歌名)|norm(歌手)（按「搜索用的词」算，不是候选视频标题）
+    string title = ""        // MV 候选标题（开播/下载显示用）
+    string artist = ""       // MV 候选歌手
+    string kw = ""           // 触发这次预加载的关键词（如「你的万水千山 - 海来阿木」）
+    bool found = false       // true = 找到并解析出直链；false = 确认暂无 MV
+    string src = ""          // 来源名（网易云 / 酷狗 / 哔哩哔哩 / 头条视频 / 抖音…）
+    int quality = 0          // 画质数值（1080 / 720 / 540 …；仅展示/排序用）
+    string qlabel = ""       // 画质标签（"1080P" 等）
+    float dur = 0.0          // 时长秒
+    string url = ""          // 可播放直链（带时效；超过 HIT_TTL 视为过期，会重新搜索）
+    int ts = 0               // 写入时间（Unix 毫秒）
+}
+
+export const int HIT_TTL_MS = 1800000        // 30 分钟
+export const int MISS_TTL_MS = 21600000      // 6 小时
+export const int MAX_ITEMS = 500
+
+func app_dir(): string {
+    // ★ 2026-12-28：实现收敛到 store_paths.data_dir（4 份拷贝 → 1 份）
+    return store_paths.data_dir()
+}
+
+export func store_path(): string {
+    return dirs.join(app_dir(), "mv_preload.json")
+}
+
+func canon(string s): string {
+    string t = strings.trim(s)
+    return t.to_lower().replace(" ", "").replace("　", "")
+}
+
+// 关键词拆成 [歌名, 歌手]（与 mv_core.split_kw 同口径：按 " - " 拆 ✓）
+export func kw_parts(string kw): Array[string] {
+    string title = strings.trim(kw)
+    string artist = ""
+    Array[string] parts = strings.split(kw, " - ")
+    if parts.len() >= 2 {
+        title = strings.trim(parts[0])
+        artist = strings.trim(parts[1])
+    }
+    return [title, artist]
+}
+
+export func norm_key(string title, string artist): string {
+    return canon(title) + "|" + canon(artist)
+}
+
+// 由收藏行/歌名歌手拼搜索关键词（歌手已在歌名里就不重复拼 ✓）
+export func make_kw(string title, string artist): string {
+    string t = strings.trim(title)
+    string a = strings.trim(artist)
+    if a != "" and not strings.has(t, a) { return t + " - " + a }
+    return t
+}
+
+export func entry_key(string kw): string {
+    var ka = kw_parts(kw)
+    return norm_key(ka[0], ka[1])
+}
+
+// 旧 v1 十一字段数组 → MvCacheEntry（兼容旧 mv_preload.json）
+func decode_legacy(any one0): MvCacheEntry {
+    var one = one0 as Array
+    MvCacheEntry e = new MvCacheEntry()
+    if one == null { return e }
+    if one.len() > 0 { e.key = _str(one[0]) }
+    if one.len() > 1 { e.title = _str(one[1]) }
+    if one.len() > 2 { e.artist = _str(one[2]) }
+    if one.len() > 3 { e.kw = _str(one[3]) }
+    if one.len() > 4 { e.found = _str(one[4]) == "1" }
+    if one.len() > 5 { e.src = _str(one[5]) }
+    if one.len() > 6 { e.quality = _int_or(_str(one[6]), 0) }
+    if one.len() > 7 { e.qlabel = _str(one[7]) }
+    if one.len() > 8 { e.dur = _float(_str(one[8])) }
+    if one.len() > 9 { e.url = _str(one[9]) }
+    if one.len() > 10 { e.ts = _int_or(_str(one[10]), 0) }
+    return e
+}
+
+// 新 v2 具名对象 → MvCacheEntry
+func decode_object(Dict[string, any] o): MvCacheEntry {
+    return new MvCacheEntry(
+        key = jsons.get_str(o, "key", ""),
+        title = jsons.get_str(o, "title", ""),
+        artist = jsons.get_str(o, "artist", ""),
+        kw = jsons.get_str(o, "kw", ""),
+        found = jsons.get_bool(o, "found", false),
+        src = jsons.get_str(o, "src", ""),
+        quality = jsons.get_int(o, "quality", 0),
+        qlabel = jsons.get_str(o, "qlabel", ""),
+        dur = _float(jsons.get_str(o, "dur", "0")),
+        url = jsons.get_str(o, "url", ""),
+        ts = jsons.get_int(o, "ts", 0))
+}
+
+// 读全部缓存；文件不存在 / 坏了 ⇒ 空数组，绝不抛 ✓
+export func load_all(): Array[MvCacheEntry] {
+    Array[MvCacheEntry] out = []
+    string p = store_path()
+    // ★ 2026-12-28：主文件缺失/损坏时 read_json 会回退 .bak
+    if not files.exists(p) and not files.exists(p + ".bak") { return out }
+    var d = sio.read_json(p)
+    var m = d as Dict[string, any]
+    if m == null { return out }
+    var items = jsons.get_obj(m, "items")
+    if items is Array => raw {
+        int i = 0
+        while i < raw.len() {
+            var one = raw[i]
+            var obj = one as Dict[string, any]
+            if obj != null {
+                var eo = decode_object(obj)
+                if eo.key != "" { out.add(eo) }
+            } else if one is Array {
+                var el = decode_legacy(one)
+                if el.key != "" { out.add(el) }
+            }
+            i = i + 1
+        }
+    }
+    return out
+}
+
+// 记录 → v2 具名对象
+func encode_entry(MvCacheEntry e): Dict[string, any] {
+    Dict[string, any] d = {
+        "key": e.key,
+        "title": e.title,
+        "artist": e.artist,
+        "kw": e.kw,
+        "found": e.found,
+        "src": e.src,
+        "quality": e.quality,
+        "qlabel": e.qlabel,
+        "dur": _str(e.dur),
+        "url": e.url,
+        "ts": e.ts
+    }
+    return d
+}
+
+export func save_all(Array[MvCacheEntry] items): bool {
+    try { dirs.mkdir_p(app_dir()) } catch e { return false }
+    Array[Dict[string, any]] records = []
+    for items to e { records.add(encode_entry(e)) }
+    // ★ 2026-12-28：原子写（.tmp → 备份 .bak → 改名）
+    return sio.write_json_atomic(store_path(), {version: 2, items: records})
+}
+
+func same_or_swapped(string akey, string title, string artist): bool {
+    string k1 = norm_key(title, artist)
+    if akey == k1 { return true }
+    if artist != "" and akey == norm_key(artist, title) { return true }
+    return false
+}
+
+// 查缓存：先按「歌名|歌手」精确匹配（含顺序颠倒的旧文件名），
+//   关键词没带歌手时（如只有歌名）再退回按歌名匹配 ✓
+//   未命中返回 key=="" 的空记录（调用方判 `e.key != ""` 即可）
+export func lookup(Array[MvCacheEntry] items, string kw): MvCacheEntry {
+    MvCacheEntry none = new MvCacheEntry()
+    var ka = kw_parts(kw)
+    string t = ka[0]
+    string a = ka[1]
+    if canon(t) == "" { return none }
+    // 倒序遍历（后写入的优先，保险）
+    int i = items.len() - 1
+    while i >= 0 {
+        var e = items[i]
+        if e.key != "" and same_or_swapped(e.key, t, a) { return e }
+        i = i - 1
+    }
+    if a == "" or a != "" {
+        // 退回按歌名匹配：缓存里按搜索词拆出的歌名 == 查询歌名
+        string wt = canon(t)
+        i = items.len() - 1
+        while i >= 0 {
+            var e = items[i]
+            if e.key != "" {
+                var ek = kw_parts(e.kw)
+                if canon(ek[0]) == wt { return e }
+            }
+            i = i - 1
+        }
+    }
+    return none
+}
+
+func find_idx(Array[MvCacheEntry] items, string key): int {
+    int i = items.len() - 1
+    while i >= 0 {
+        if items[i].key == key { return i }
+        i = i - 1
+    }
+    return -1
+}
+
+export func put(Array[MvCacheEntry] items, string kw, string title, string artist,
+                string src, string quality, string qlabel, float dur, string url, int now_ms): Array[MvCacheEntry] {
+    string key = entry_key(kw)
+    MvCacheEntry e = new MvCacheEntry(
+        key = key, title = title, artist = artist, kw = kw, found = true,
+        src = src, quality = _int_or(quality, 0), qlabel = qlabel, dur = dur,
+        url = url, ts = now_ms)
+    Array[MvCacheEntry] out = []
+    int replaced = -1
+    for items to r { out.add(r) }
+    replaced = find_idx(out, key)
+    if replaced >= 0 { out[replaced] = e } else { out.add(e) }
+    if out.len() > MAX_ITEMS {
+        Array[MvCacheEntry] cut = []
+        int start = out.len() - MAX_ITEMS
+        int j = start
+        while j < out.len() { cut.add(out[j]); j = j + 1 }
+        out = cut
+    }
+    return out
+}
+
+export func put_miss(Array[MvCacheEntry] items, string kw, int now_ms): Array[MvCacheEntry] {
+    string key = entry_key(kw)
+    MvCacheEntry e = new MvCacheEntry(key = key, kw = kw, found = false, ts = now_ms)
+    Array[MvCacheEntry] out = []
+    for items to r { out.add(r) }
+    int replaced = find_idx(out, key)
+    if replaced >= 0 { out[replaced] = e } else { out.add(e) }
+    return out
+}
+
+// 删除某关键词的缓存（播放时发现直链失效 ⇒ 清掉重新搜 ✓）
+export func drop(Array[MvCacheEntry] items, string kw): Array[MvCacheEntry] {
+    string key = entry_key(kw)
+    Array[MvCacheEntry] out = []
+    for items to r {
+        if r.key == key { continue }
+        out.add(r)
+    }
+    return out
+}
+
+func age_ms(MvCacheEntry e, int now_ms): int {
+    if e.ts <= 0 { return 999999999 }
+    int d = now_ms - e.ts
+    if d < 0 { d = 0 }
+    return d
+}
+
+export func is_hit_fresh(MvCacheEntry e, int now_ms): bool {
+    if e.key == "" { return false }
+    return e.found and e.url != "" and age_ms(e, now_ms) <= HIT_TTL_MS
+}
+
+export func is_miss_fresh(MvCacheEntry e, int now_ms): bool {
+    if e.key == "" { return false }
+    return (not e.found) and age_ms(e, now_ms) <= MISS_TTL_MS
+}

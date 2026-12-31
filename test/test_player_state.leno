@@ -14,6 +14,7 @@ import files
 import strings
 import "../kuwo_lyric.leno" as kwo       // 只为测逐字包的**解码**（内层那一步 ✓）
 import "../dl_engine.leno" as eng        // 测"找本地文件"（定位/删除要用 ✓）
+import "../songrow.leno" as srow
 use pl.Player
 
 var fails = 0
@@ -132,10 +133,10 @@ main() {
     //   ⇒ 双击它就直接播半截、还不触发边下边播 ✗（群友指出的坑 ✓）
     //   三处口径必须一致：dl_engine.find_local / dl_engine.resolve_locals / player.is_audio ✓
     files.write(dirs.join(dir, "@半截 - 歌手.mp3"), "x")
-    check("find_local：`@` 半截文件不算已有 ", eng.find_local(["kuwo", "半截", "歌手"], dir) == "")
-    check("resolve_locals：`@` 半截文件同样不算 ", eng.resolve_locals([["kuwo", "半截", "歌手"]], dir)[0] == "")
+    check("find_local：`@` 半截文件不算已有 ", eng.find_local(new srow.SongRow(id = "kuwo", name = "半截", artist = "歌手"), dir) == "")
+    check("resolve_locals：`@` 半截文件同样不算 ", eng.resolve_locals([new srow.SongRow(id = "kuwo", name = "半截", artist = "歌手")], dir)[0] == "")
     files.write(dirs.join(dir, "完整 - 歌手.mp3"), "x")
-    check("find_local：正常名照认（半截不挡成品 ✓）", eng.find_local(["kuwo", "完整", "歌手"], dir) != "")
+    check("find_local：正常名照认（半截不挡成品 ✓）", eng.find_local(new srow.SongRow(id = "kuwo", name = "完整", artist = "歌手"), dir) != "")
     Player sA = new Player()
     check("is_audio：`@` 半截文件不当音频（扫目录不列出 ✓）", (not sA.is_audio("@半截 - 歌手.mp3")) and sA.is_audio("完整 - 歌手.mp3"))
     files.delete(dirs.join(dir, "@半截 - 歌手.mp3"))
@@ -226,6 +227,7 @@ main() {
     check("队列里没下载的那首：歌词路径 = 输出目录的同名 .lrc ", s3.lrc_path() == dirs.join(tdir2, "晚到 - 歌手.lrc"))
     check("歌词还没到 -> 空歌词（不崩）", s3.lyric_count() == 0)
     files.write(dirs.join(tdir2, "晚到 - 歌手.lrc"), "[00:00.00]第一句\n[00:05.00]第二句\n")
+    sleep(600)   // ★ 2026-12-28：ensure_lrc 的 stat 节流窗口 500ms（同曲同路径），等窗口过去再断言
     check("歌词**晚到也能补读** （不换歌/不重启）", s3.lyric_count() == 2)
     check("补读后取词正确 ", s3.lyric_text_at(1) == "第二句")
     files.delete(dirs.join(tdir2, "晚到 - 歌手.lrc"))
@@ -279,6 +281,7 @@ main() {
     check("覆盖重读：先读到纯 LRC（逐字条 = 0）", s4.lyric_count() == 1 and s4.lyric_word_count() == 0)
     //   再把它**覆盖**成逐字版（同名同路径 ✓ 只有内容变）
     files.write(dirs.join(tdir3, nm3 + ".lrc"), "[00:01.00]<1000,200>逐<1300,200>字<1600,200>版\n")
+    sleep(600)   // ★ 2026-12-28：同上（等 ensure_lrc 的 500ms 节流窗口）
     check("覆盖重读：文件换了 -> **自动重读**（逐字条 = 3）", s4.lyric_word_count() == 3 and s4.lyric_text_at(0) == "逐字版")
     files.delete(dirs.join(tdir3, nm3 + ".mp3"))
     files.delete(dirs.join(tdir3, nm3 + ".lrc"))
@@ -290,10 +293,10 @@ main() {
     files.write(dirs.join(tdir5, "找歌 - 歌手.mp3"), "x")
     files.write(dirs.join(tdir5, "找歌 - 歌手.lrc"), "[00:00.00]x\n")
     files.write(dirs.join(tdir5, "别的 - 歌手.flac"), "x")
-    Array[string] row5 = ["id", "找歌", "歌手", "专辑", "3:00", "mp3", "1"]
+    srow.SongRow row5 = new srow.SongRow(id = "id", name = "找歌", artist = "歌手", album = "专辑", duration = "180", ext = "mp3", sizetext = "1 MB", bytes = 1048576, src = "kuwo")
     string got5 = eng.find_local(row5, tdir5)
     check("找本地：按「歌名 - 歌手」前缀找到音频 ", got5 != "" and got5.slice(got5.len() - 4, got5.len()) == ".mp3")
-    check("找本地：同名 .lrc **不算**（那是歌词）", eng.find_local(["id", "没这首", "歌手"], tdir5) == "")
+    check("找本地：同名 .lrc **不算**（那是歌词）", eng.find_local(new srow.SongRow(id = "id", name = "没这首", artist = "歌手"), tdir5) == "")
     check("找本地：目录不存在 -> 空串（不崩）", eng.find_local(row5, dirs.join(_tmpdir(), "根本没有这个目录")) == "")
     files.delete(dirs.join(tdir5, "找歌 - 歌手.mp3"))
     files.delete(dirs.join(tdir5, "找歌 - 歌手.lrc"))

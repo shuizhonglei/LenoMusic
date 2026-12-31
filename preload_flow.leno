@@ -1,0 +1,174 @@
+// preload_flow.leno — 收藏歌曲 MV 后台预加载调度（★ v30：从 musicdl_gui.leno 拆出）
+//
+// 职责：按收藏列表顺序，把「无缓存 / 缓存过期」的歌曲排入队列，后台逐首搜索 + 探测时长并写入缓存。
+// 跨定时器状态收敛在模块单例 `PreloadManager`；宿主通过 `pref.state()` 读取或直接调用 `pref.tick()` / `pref.invalidate()`。
+import threads
+import times
+import "./dl_favorites.leno" as fav
+import "./mv_core.leno" as mvc
+import "./common_util.leno" as util   // ★ 2026-12-28：取消令牌
+import "./timeouts.leno" as tmo        // ★ 2026-12-28：超时常量单一来源
+import "./mv_cache.leno" as mvcache
+import "./mv_embed.leno" as mve
+
+export struct PreloadManager {
+    bool dirty = true                // 收藏有变/首次启动 ⇒ 重新排队
+    int checkTicks = 0               // >0 时倒计时；到 0 复查收藏（≈30 秒）
+    Array[string] queue = []
+    int queueIdx = 0
+    bool running = false
+    Channel? ch = null
+    Thread? thread = null
+    string kw = ""
+    int waitTicks = 0
+    int done = 0
+    // ★ 2026-12-28：被超时替换掉的旧线程（由 reapPreOrphans 回收）
+    Array[Thread] orphans = []
+    util.CancelToken? tok = null       // ★ 2026-12-28：预加载线程取消令牌
+}
+
+PreloadManager gPre = new PreloadManager()
+
+// ★ 2026-12-28：孤儿线程回收（同 mv_flow 的 parkOrphan / reapMvOrphans）
+func parkPreOrphan(Thread? t) {
+    if t is Thread => ot { gPre.orphans.add(ot) }
+}
+
+func reapPreOrphans() {
+    if gPre.orphans.len() == 0 { return }
+    Array[Thread] keep = []
+    for gPre.orphans to t {
+        if t is Thread {
+            if t.state() == "running" {
+                keep.add(t)
+            } else {
+                try { t.join() } catch e { util.ignore(e, "pre orphan join") }
+            }
+        }
+    }
+    gPre.orphans = keep
+}
+
+export func state(): PreloadManager {
+    return gPre
+}
+
+// 收藏变更时标脏，下一拍重新排队
+export func invalidate() {
+    gPre.dirty = true
+    gPre.checkTicks = 0
+}
+
+// 纯判定：该缓存条目是否仍可复用（命中未过期或暂无 MV 未过期）
+export func needs_preload(mvcache.MvCacheEntry ent, int now_ms): bool {
+    if ent.key == "" { return true }
+    return not (mvcache.is_hit_fresh(ent, now_ms) or mvcache.is_miss_fresh(ent, now_ms))
+}
+// ★ v23：MV 预加载后台线程（不做界面、不启动 ffplay；只查源 + 选最优 + 探时长，结果经 channel 回主线程写缓存 ✓）
+func mv_pre_worker(string kw, any ch, util.CancelToken? tok): Array[string] {
+    Array[mvc.MvCandidate] cands = mvc.find_candidates_c(kw, tok)
+    if util.is_cancelled(tok) { return [""] }
+    mvc.MvCandidate best = mvc.pick_best(cands)
+    Array[string] r = [best.title, best.artist, best.src, best.url, _str(best.quality), best.qlabel]
+    if best.url != "" {
+        float dur = mve.probe_duration(best.url)
+        r.add(_str(dur))
+    }
+    if ch is Channel => c0 { c0.send(r) }
+    return r
+}
+
+// ★ v23：收藏歌曲 MV 预加载调度（每 120ms 一拍调用；一次只搜一首，避免同时打太多接口 ✓）
+//   收藏有新增/删除 或 每 30 秒复查一次：把「没缓存 / 缓存过期」的收藏歌排进队列，后台逐首预加载 ✓
+export func tick() {
+    reapPreOrphans()
+    if gPre.running {
+        gPre.waitTicks = gPre.waitTicks + 1
+        var msg = null
+        if gPre.ch is Channel => ch {
+            var m = ch.try_receive()
+            while m != null {
+                msg = m
+                m = ch.try_receive()
+            }
+        }
+        string errs = ""
+        if gPre.thread is Thread => t {
+            if t.state() == "error" { errs = t.error() }
+        }
+        if msg == null and errs == "" and gPre.waitTicks <= tmo.PRELOAD_TICKS { return }
+        string doneKw = gPre.kw
+        gPre.running = false
+        util.cancel_token(gPre.tok)   // ★ 2026-12-28：超时后通知后台线程尽快退出
+        parkPreOrphan(gPre.thread)
+        gPre.thread = null
+        gPre.ch = null
+        reapPreOrphans()
+        gPre.kw = ""
+        gPre.waitTicks = 0
+        if msg is Array => a {
+            var citems = mvcache.load_all()
+            if a.len() >= 4 and _str(a[3]) != "" {
+                string ttl = _str(a[0])
+                string art = _str(a[1])
+                string src = _str(a[2])
+                string url = _str(a[3])
+                string qnum = ""
+                string qlab = ""
+                float dur = 0.0
+                if a.len() >= 5 { qnum = _str(a[4]) }
+                if a.len() >= 6 { qlab = _str(a[5]) }
+                if a.len() >= 7 { dur = _float(a[6]) }
+                citems = mvcache.put(citems, doneKw, ttl, art, src, qnum, qlab, dur, url, _int(times.ms()))
+                mvcache.save_all(citems)
+                gPre.done = gPre.done + 1
+                print("[dmv-pre] 已预加载 MV（" + _str(gPre.done) + "）：" + doneKw + " | " + src + " " + qlab + "\n")
+            } else {
+                citems = mvcache.put_miss(citems, doneKw, _int(times.ms()))
+                mvcache.save_all(citems)
+                print("[dmv-pre] 预加载完成（暂无 MV）：" + doneKw + "\n")
+            }
+        } else {
+            print("[dmv-pre] 预加载失败/超时（不写缓存，稍后再试）：" + doneKw + " " + errs + "\n")
+        }
+    }
+    if gPre.running { return }
+    if gPre.checkTicks > 0 { gPre.checkTicks = gPre.checkTicks - 1 }
+    if gPre.dirty or gPre.checkTicks <= 0 {
+        gPre.dirty = false
+        gPre.checkTicks = 250                 // ≈30 秒后再复查收藏（新收藏/过期条目）
+        gPre.queue = []
+        gPre.queueIdx = 0
+        Array[fav.FavItem] favs = fav.load()
+        var cs = mvcache.load_all()
+        int nnow = _int(times.ms())
+        int i = favs.len() - 1               // 新收藏的优先预加载（收藏追加在末尾 ✓）
+        while i >= 0 {
+            fav.FavItem row = favs[i]
+            string ttl = _str(row.song.name)
+            string art = _str(row.song.artist)
+            if ttl != "" {
+                string kw = mvcache.make_kw(ttl, art)
+                var ent = mvcache.lookup(cs, kw)
+                if needs_preload(ent, nnow) { gPre.queue.add(kw) }
+            }
+            i = i - 1
+        }
+        if gPre.queue.len() > 0 {
+            print("[dmv-pre] 收藏预加载队列：" + _str(gPre.queue.len()) + " 首待搜索\n")
+        }
+    }
+    if gPre.queueIdx < gPre.queue.len() {
+        string kw = gPre.queue[gPre.queueIdx]
+        gPre.queueIdx = gPre.queueIdx + 1
+        gPre.kw = kw
+        Channel ch = threads.channel(4)
+        gPre.ch = ch
+        gPre.running = true
+        gPre.waitTicks = 0
+        gPre.tok = util.new_cancel_token()
+        gPre.thread = threads.start(mv_pre_worker, kw, ch, gPre.tok)
+        print("[dmv-pre] 后台预加载 MV 开始（" + _str(gPre.queueIdx) + "/" + _str(gPre.queue.len()) + "）：" + kw + "\n")
+    }
+}
+

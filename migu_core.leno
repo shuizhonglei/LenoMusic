@@ -1,0 +1,248 @@
+// migu_core.leno — 咪咕音乐核心（搜索 / 取直链 / 探体积）
+//
+// 接口（2026-12-25 逐步真跑验过；免登录、免签名）：
+//   搜索：GET https://c.musicapp.migu.cn/MIGUM2.0/v1.0/content/search_all.do
+//             ?text=<关键词>&pageNo=1&pageSize=<N>&searchSwitch={"song":1,"album":0,"singer":0,"tagSong":0,"mvSong":0,"bestShow":1,"songlist":0}
+//         ⇒ songResultData.result[]：id / contentId / copyrightId / name / singers[{name}] / albums[{name}] / rateFormats[]
+//         实测 pageSize 会被忽略（总回 ~20 条）⇒ 出表前自己按 limit 截断 ✓
+//   取直链：GET https://app.u.nf.migu.cn/pc/strategy/pc/listen/v2.0
+//             ?contentId=<contentId>&copyrightId=<copyrightId>&resourceType=2&netType=01&toneFlag=PQ&scene=
+//         请求头必须带 **channel: 0140210**（缺了回 299999 "channel不能为空" ✓）；Referer/Origin 按网页版 v5 带上
+//         ⇒ code=000000 时 data：
+//              · **免费曲**：data.url = 完整直链（freetyst.nf.migu.cn，mp3 128k，带 Tim/Key 时效签名）；data.song.duration 秒
+//              · **会员/付费曲**：不给 data.url，只给 auditionsLength=60（试听）或 dialogInfo（需登录/开会员）
+//              · 更高音质（HQ/SQ）：未登录一律 440003 "登录后免费试听" ⇒ 只有 PQ（128k mp3）可拿 ✓
+//
+// ★ 用户口径（2026-12-25）：**不要试听** —— 只能试听/拿不到完整链的曲目在列表里直接筛掉、不显示 ✓
+//   判据（parselisten）：data.url 为空 / 非 http ⇒ 拿不到；auditionsLength > 0 ⇒ 是试听片段 ⇒ 一律返回空串
+//   ⇒ proberow 拿不到完整直链就不回填体积 ⇒ 收尾 keep_downloadable 把该行筛掉（与其他音源同一处过滤 ✓）
+//
+// ★ 实测要记住的三点：
+//   ① 直链带时效（Tim/Key 签名）⇒ **不写进行里**（第 10 项留空）：下载/试听时由 dl_engine.directurl → getdirecturl 现取新鲜链 ✓
+//   ② id 做成复合串 `<contentId>#<copyrightId>`（两段都是数字，不含 `#` ✓；和 yinyueku 的复合 id 同一手法）
+//      因为取直链要 contentId + copyrightId 两样，而引擎只把行里的 id 原样传回来 ✓
+//   ③ 搜索响应不带时长/体积；listen 响应带 song.duration ⇒ proberow 取链后补时长 + HEAD 探体积（thirdparty.remotelen ✓）
+//      注意：proberow 只是"探大小"，探到的直链**只用于 HEAD**，不写入行（见 ①）
+import jsons
+import strings
+import "WebNet" as net
+import "./songrow.leno" as srow
+import "./thirdparty.leno" as thirdparty
+
+use net.(HttpClient)
+use net.(Response)
+
+const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+const SEARCH_API = "https://c.musicapp.migu.cn/MIGUM2.0/v1.0/content/search_all.do"
+const LISTEN_API = "https://app.u.nf.migu.cn/pc/strategy/pc/listen/v2.0"
+const CHANNEL = "0140210"
+const SEP = "#"
+// 只搜歌曲（其余栏目全关，响应小一半）
+const SWITCH = "{\"song\":1,\"album\":0,\"singer\":0,\"tagSong\":0,\"mvSong\":0,\"bestShow\":1,\"songlist\":0}"
+
+export func useragent(): string { return UA }
+
+// 咪咕网页版（v5）要求的头：channel 必带；Referer/Origin 按音乐站带（实测缺 channel 直接 299999 ✓）
+export func headers(): Array[string] {
+    Array[string] out = []
+    out.add("Referer: https://music.migu.cn/v5/")
+    out.add("Origin: https://music.migu.cn")
+    out.add("channel: " + CHANNEL)
+    return out
+}
+
+export func prepare(HttpClient client) {
+    client.setTimeout(20000)
+}
+
+export func apiurl(): string { return LISTEN_API }
+
+// ==================== 复合 id ====================
+// 复合 id：`<contentId>#<copyrightId>`（导出 ⇒ 离线金标直接压它 ✓）
+export func makesid(string contentId, string copyrightId): string {
+    return contentId + SEP + copyrightId
+}
+
+// 复合 id → [contentId, copyrightId]（段数不足 ⇒ 缺的补空串；调用方判空 ⇒ 安全失败，不抛 ✓）
+export func parsesongid(string songid): Array[string] {
+    Array[string] out = []
+    if songid != "" {
+        int p = strings.find(songid, SEP)
+        if p >= 0 {
+            out.add(songid.slice(0, p - 1))
+            out.add(songid.slice(p + 1, songid.len()))
+        } else {
+            out.add(songid)
+        }
+    }
+    while out.len() < 2 { out.add("") }
+    return out
+}
+
+// 直链后缀 → 扩展名（与 kuwo_core / yinyueku_core 同口径）
+export func extfromurl(string link): string {
+    string low = link.to_lower()
+    int query = strings.find(low, "?")
+    if query >= 0 { low = low.slice(0, query - 1) }
+    if low.ends_with(".flac") { return "flac" }
+    if low.ends_with(".mp3") { return "mp3" }
+    if low.ends_with(".m4a") { return "m4a" }
+    if low.ends_with(".ogg") { return "ogg" }
+    if low.ends_with(".wav") { return "wav" }
+    return ""
+}
+
+// ==================== URL 配方（导出 ⇒ 离线回归锁死）====================
+export func searchurl(string keyword, int limit): string {
+    int n = limit
+    if n <= 0 { n = 20 }
+    return SEARCH_API + net.buildQuery({"text": keyword, "pageNo": "1", "pageSize": _str(n), "searchSwitch": SWITCH})
+}
+
+// 取直链 URL（type=2 歌曲；netType=01 移动网络；toneFlag=PQ 标准 128k —— 未登录只有它给完整链 ✓）
+export func listenurl(string songid): string {
+    Array[string] p = parsesongid(songid)
+    if p[0] == "" or p[1] == "" { return "" }
+    return LISTEN_API + net.buildQuery({"contentId": p[0], "copyrightId": p[1], "resourceType": "2",
+                                        "netType": "01", "toneFlag": "PQ", "scene": ""})
+}
+
+// ==================== ① 搜索 ====================
+// 返回的行**没有体积/时长**（见头部 ③）⇒ 交给引擎的阶段 B 逐首补（proberow ✓）
+export func searchrows(HttpClient client, string keyword, int limit): Array[srow.SongRow] {
+    Response resp = client.get(searchurl(keyword, limit))
+    if not resp.ok() { return [] }
+    return parsesearch(resp.body, limit)
+}
+
+// 搜索响应 → 歌曲行（**纯函数** ⇒ 离线金标直接压它 ✓）
+export func parsesearch(string body, int limit): Array[srow.SongRow] {
+    Array[srow.SongRow] rows = []
+    var root = jsons.decode(body) as Dict[string, any]
+    if root == null { return rows }
+    if jsons.get_str(root, "code", "") != "000000" { return rows }
+    var data = root["songResultData"] as Dict[string, any]
+    if data == null { return rows }
+    if data["result"] is Array => list {
+        int i = 0
+        while i < list.len() {
+            if limit > 0 and rows.len() >= limit { break }
+            var s = list[i] as Dict[string, any]
+            i = i + 1
+            if s == null { continue }
+            string contentId = jsons.get_str(s, "contentId", "")
+            string copyrightId = jsons.get_str(s, "copyrightId", "")
+            string name = jsons.get_str(s, "name", "")
+            if contentId == "" or copyrightId == "" or name == "" { continue }
+
+            // 歌手是数组 ⇒ 拼成 "/" 分隔（与酷狗 / 音乐库的行口径一致 ✓）
+            string artist = ""
+            var ar = s["singers"]
+            if ar is Array {
+                for ar to a {
+                    var ad = a as Dict[string, any]
+                    if ad == null { continue }
+                    string one = jsons.get_str(ad, "name", "")
+                    if one == "" { continue }
+                    if artist != "" { artist = artist + "/" }
+                    artist = artist + one
+                }
+            }
+            string album = ""
+            var al = s["albums"]
+            if al is Array {
+                for al to a {
+                    var ad = a as Dict[string, any]
+                    if ad == null { continue }
+                    string one = jsons.get_str(ad, "name", "")
+                    if album == "" and one != "" { album = one }
+                }
+            }
+
+            // 时长：listen 时补（见头部 ③）；格式/大小：proberow 拿到完整直链后回填
+            // 直链：**不落盘**（时效）⇒ 下载/试听时现取 ✓ 见头部 ①
+            rows.add(new srow.SongRow(
+                id = makesid(contentId, copyrightId),
+                name = name,
+                artist = artist,
+                album = album,
+                duration = "0",
+                ext = "",
+                sizetext = "",
+                bytes = 0,
+                src = "migu",
+                url = ""))
+        }
+    }
+    return rows
+}
+
+// ==================== ② 取直链 ====================
+// listen 响应 → [url, duration, formatType, lrcUrl]
+//   ★ 只认"完整可下"：auditionsLength > 0（试听片段）或没有 http 直链 ⇒ 一律空串（用户口径：不要试听 ✓）
+//   导出是纯函数 ⇒ 离线金标能直接压（见 test/test_migu.leno ✓）
+export func parselisten(string body): Array[string] {
+    Array[string] out = []
+    out.add("")
+    out.add("")
+    out.add("")
+    out.add("")
+    var root = jsons.decode(body) as Dict[string, any]
+    if root == null { return out }
+    if jsons.get_str(root, "code", "") != "000000" { return out }
+    var d = root["data"] as Dict[string, any]
+    if d == null { return out }
+    if jsons.get_int(d, "auditionsLength", 0) > 0 { return out }     // 试听片段 ⇒ 不要
+    string link = jsons.get_str(d, "url", "").trim()
+    if not link.starts_with("http") { return out }
+    out[0] = link
+    out[2] = jsons.get_str(d, "audioFormatType", "")
+    out[3] = jsons.get_str(d, "lrcUrl", "")
+    var song = d["song"] as Dict[string, any]
+    if song != null { out[1] = _str(jsons.get_int(song, "duration", 0)) }
+    return out
+}
+
+// 向咪咕要一首歌的直链信息（失败/试听/会员 ⇒ 四项皆空串，不抛 ✓）
+export func listeninfo(HttpClient client, string songid): Array[string] {
+    Array[string] empty = ["", "", "", ""]
+    string u = listenurl(songid)
+    if u == "" { return empty }
+    try {
+        Response resp = client.get(u)
+        if not resp.ok() { return empty }
+        return parselisten(resp.body)
+    } catch e {
+        return empty
+    }
+}
+
+// 对**一行**补 时长 / 格式 / 体积（原地改）；拿不到完整直链就保持原样 ⇒ 该行不进结果表 ✓
+//   ⚠ 探到的直链只用来 HEAD 量体积，**不写进 F_URL**（有时效，下载时现取 ✓）
+export func proberow(HttpClient client, srow.SongRow row) {
+    if row.ext != "" { return }
+    Array[string] info = listeninfo(client, row.id)
+    string link = info[0]
+    if link == "" { return }
+    int n = thirdparty.remotelen(client, link)
+    if n <= 0 { return }                 // 体积探不到 ⇒ 按"没有大小不入表"处理 ✓
+    string ext = extfromurl(link)
+    if ext == "" { ext = "mp3" }
+    if _int_or(info[1], 0) > 0 { row.duration = info[1] }
+    row.ext = ext
+    row.bytes = n
+    row.sizetext = srow.fmtsize(n)
+    row.url = ""
+}
+
+// 现取直链（下载 / 试听共用入口；空串 = 拿不到完整链）—— 见头部 ①
+export func getdirecturl(HttpClient client, string songid): string {
+    Array[string] info = listeninfo(client, songid)
+    return info[0]
+}
+
+// 歌词地址（lrcUrl；空串 = 没有）
+export func getlrcurl(HttpClient client, string songid): string {
+    Array[string] info = listeninfo(client, songid)
+    return info[3]
+}

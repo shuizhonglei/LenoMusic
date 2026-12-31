@@ -1,0 +1,240 @@
+// dl_fav_win.leno — 「收藏列表」浮层（OverlayDialog 单例；画表、勾选、移除、下载勾选）
+//
+// 数据与持久化全在 dl_favorites.leno（纯逻辑 ✓），本文件只管界面：
+//   · 表格：勾选列 / 歌名(带图标) / 歌手 / 专辑 / 时长 / 格式 / 大小 / 来源
+//   · 上排：「共 N 首 · 已选 M 首」+ 全选 / 全不选
+//   · 下排：移除收藏（删勾选项，**无二次确认**，hover 提示里写明）/ 下载勾选（交给宿主走 dl_flow）/ 关闭
+//   · 表格支持单选（点一行）/ 多选（Ctrl/Shift 点、或逐行勾）；下载与移除看的是**勾选列** ✓
+//   · ★ 2026-12-25：**双击某一行 = 播放**（从这首起播整张收藏列表；没下的走边下边播 ✓）—— 浮层随即收起，露出播放条 ✓
+//   · 勾选数为 0 时「下载勾选」「移除收藏」置灰 ✓
+// ⚠ 浮层单例（同 dl_settings_win.leno：只创建一次，body 每次打开重建 ⇒ 显示最新收藏 ✓）
+import "SDL3" as SDL3
+import "./dl_favorites.leno" as fav
+import "./dl_engine.leno" as eng
+import "./songrow.leno" as srow
+import "./ui_theme.leno" as ui          // ★ v24：深空极光按钮样式
+use SDL3.(Window, OverlayDialog, Label, Button, HBox, VBox, Table)
+
+// 表格记录（字段顺序 = fav_keys() 顺序；和 search_page.SearchRow 同形，少一份各自为政 ✓）
+struct FavRow {
+    string pad = ""
+    string name = ""
+    string artist = ""
+    string album = ""
+    string duration = ""
+    string ext = ""
+    string size = ""
+    string src = ""
+}
+
+func fav_keys(): Array[string] {
+    return ["pad", "name", "artist", "album", "duration", "ext", "size", "src"]
+}
+
+func fav_headers(): Array[string] {
+    return ["", "歌名", "歌手", "专辑", "时长", "格式", "大小", "来源"]
+}
+
+// 单例浮层 + 当前列表数据（重建 body 时从磁盘重读 ⇒ 永远是最新收藏 ✓）
+OverlayDialog? gDlg = null
+bool gOpen = false
+Array[fav.FavItem] gItems = []
+
+func ensure_overlay(Window parent): OverlayDialog {
+    if gDlg is OverlayDialog => d { return d }
+    // ★ v25：交给主题驱动（深色墨蓝卡片 / 浅色白卡片）
+    OverlayDialog d = SDL3.createOverlayDialog({w: 820, h: 560, title: "收藏列表", title_size: 14, scrim: 110, radius: 14})
+    // ✕ / ESC / 点遮罩 ⇒ 统一走这里（下次还能再开 ✓）
+    d.on_close(func() { gOpen = false })
+    parent.addOverlayDialog(d)
+    gDlg = d
+    return d
+}
+
+// 打开收藏列表浮层。
+//   iconPath   ：歌名前的行图标（宿主传 images/music.png 的那个 rowIcon ✓）
+//   onDownload ：用户点「下载勾选」⇒ 回调勾选的歌曲行（**10 段歌曲行**，宿主播接 to_jobs/start_download ✓）；随后浮层自动关闭
+//   onChanged  ：收藏被移除（且已写盘）后回调 ⇒ 宿主刷新一下状态即可 ✓
+//   onPlay     ：★ 双击某一行 ⇒ 回调（整张收藏列表的行拷贝, 双击的那一行下标）⇒ 宿主走 play_table 播放；浮层随即关闭 ✓
+export func show_favorites_overlay(Window parent, string iconPath, func(Array[srow.SongRow]):void onDownload, func():void onChanged, func(Array[srow.SongRow], int):void onPlay) {
+    if gOpen { return }
+    gOpen = true
+    OverlayDialog ov = ensure_overlay(parent)
+    ov.set_body(build_body(iconPath, ov, onDownload, onChanged, onPlay))
+    ov.show()
+    SDL3.markFrameRedraw()
+}
+
+// 收藏记录 → 表格记录（来源 id 走 eng.srcname 翻成中文名 ✓）
+func to_row(fav.FavItem it): FavRow {
+    srow.SongRow song = it.song
+    FavRow r = new FavRow()
+    r.name = song.name
+    r.artist = song.artist
+    r.album = song.album
+    r.duration = eng.fmtduration(_int(song.duration))
+    r.ext = song.ext
+    r.size = song.sizetext
+    r.src = eng.srcname(song.src)
+    return r
+}
+
+func fill_table(Table table) {
+    // ★ v30：收藏行结构体直接 add_struct（SDL 边界展开），不再经二维字符串数组中转
+    table.set_struct_keys(fav_keys())
+    table.clear()
+    for gItems to it { table.add_struct(to_row(it)) }
+    table.uncheck_all()
+}
+
+func update_info(Label lbl, Table table, string note) {
+    lbl.set_text("共 " + _str(gItems.len()) + " 首 · 已选 " + _str(table.get_checked_rows().len()) + " 首" + note)
+}
+
+func update_buttons(Button rmBtn, Button dlBtn, Table table) {
+    bool has = table.get_checked_rows().len() > 0
+    rmBtn.set_enabled(has)
+    dlBtn.set_enabled(has)
+}
+
+// 勾选行下标 → 歌曲 SongRow（直接交给下载流程 ✓）
+func checked_rows(Table table): Array[srow.SongRow] {
+    Array[srow.SongRow] out = []
+    Array[int] idxs = table.get_checked_rows()
+    for idxs to i {
+        if i >= 0 and i < gItems.len() {
+            out.add(gItems[i].song)
+        }
+    }
+    return out
+}
+
+// 整张收藏列表的歌曲队列（传给播放/下载；SongRow 为引用对象，不随浮层移除而失效 ✓）
+func copy_items(): Array[srow.SongRow] {
+    Array[srow.SongRow] out = []
+    for gItems to it {
+        out.add(it.song)
+    }
+    return out
+}
+
+func build_body(string iconPath, OverlayDialog ov, func(Array[srow.SongRow]):void onDownload, func():void onChanged, func(Array[srow.SongRow], int):void onPlay): VBox {
+    gItems = fav.load()
+    int dw = 820
+    int dh = 520                              // 卡片 560 = 标题行 40 + 正文 520
+    int inner = dw - 60                       // 左右 pad 14 + 表格自带边距留余量 ⇒ 列宽预算
+    var body = SDL3.createVBox({x: 0, y: 0, w: dw - 4, h: dh, pad_x: 14, pad_y: 8, spacing: 8})
+
+    // ---- 上排：计数 + 全选/全不选 ----
+    var top = SDL3.createHBox({h: 26, pad_x: 0, pad_y: 0, spacing: 8})
+    Label infoLbl = SDL3.createLabel({text: "共 0 首 · 已选 0 首", font_size: 12, text_color: ui.tx_soft()})
+    ui.reg_label(infoLbl, "soft")
+    top.add(infoLbl, {grow: 1, shrink: 1, align: 1})
+    Button allBtn = SDL3.createButton({w: 64, h: 24, text: "全选", type: "dark", font_size: 12})
+    ui.btn_soft(allBtn)
+    allBtn.set_tip("勾选收藏列表里的全部歌曲（再点「下载勾选」批量下载）")
+    top.add(allBtn, {grow: 0, shrink: 0, basis: 64, align: 3})
+    Button noneBtn = SDL3.createButton({w: 72, h: 24, text: "全不选", type: "dark", font_size: 12})
+    ui.btn_soft(noneBtn)
+    noneBtn.set_tip("清空全部勾选")
+    top.add(noneBtn, {grow: 0, shrink: 0, basis: 72, align: 3})
+    body.add(top, {grow: 0, shrink: 0, align: 3})
+
+    // ---- 表格 ----
+    // 列宽预算：36+240+124+132+54+50+78+72 = 786 ≤ 表格可用宽度（820-4-28 ≈ 788）✓
+    Table table = SDL3.createTable({
+        w: inner,
+        h: 400,
+        headers: fav_headers(),
+        col_widths: [36.0, 240.0, 124.0, 132.0, 54.0, 50.0, 78.0, 72.0],
+        aligns: [1, 0, 0, 0, 1, 1, 2, 1],
+        header_aligns: [1, 0, 0, 0, 1, 1, 2, 1],
+        check_col: 0,
+        image_col: 1, image_size: 16, image_gap: 5,
+        image_path: iconPath,
+        sortable: false, zebra: true, item_h: 22, header_h: 26, font_size: 13,
+        radius: 10,
+        multi_select: true,
+        empty_text: "收藏列表是空的 —— 先在搜索结果里勾选歌曲，再点工具栏的「收藏」"
+    })
+
+    // ---- 下排按钮（先声明，回调里互相引用 ✓）----
+    Button rmBtn = SDL3.createButton({w: 96, h: 28, text: "移除收藏", type: "dark", font_size: 12})
+    ui.btn_danger(rmBtn)
+    rmBtn.set_tip("把**勾选**的歌曲从收藏列表删掉（直接删、不二次确认，删了要重新收藏）")
+    Button dlBtn = SDL3.createButton({w: 104, h: 28, text: "下载勾选", type: "primary", font_size: 12})
+    ui.btn_success(dlBtn)
+    dlBtn.set_tip("下载**勾选**的歌曲（走主界面的下载流程：文件名顺序 / 默认带歌词都按设置来）")
+    Button closeBtn = SDL3.createButton({w: 76, h: 28, text: "关闭", type: "dark", font_size: 12})
+    ui.btn_secondary(closeBtn)
+    table.set_tip("双击任意一行 = 播放（从这首起播整张收藏列表，没下过的走边下边播）")
+
+    // ---- 回调 ----
+    table.on_check(func(int col, Array[int] checked) {
+        update_info(infoLbl, table, "")
+        update_buttons(rmBtn, dlBtn, table)
+        SDL3.markFrameRedraw()
+    })
+    // ★ 双击某一行（勾选列以外）⇒ 从这首起播整张收藏列表；先收起浮层露出播放条（报错也会显示在主窗口状态栏 ✓）
+    table.on_dbl_click(func(int row, int col) {
+        if col == 0 { return }                    // 勾选列双击只当"打勾"用，别误触播放 ✗
+        if row < 0 or row >= gItems.len() { return }
+        Array[srow.SongRow] rows = copy_items()
+        int pick = row
+        ov.close()
+        if onPlay != null { onPlay(rows, pick) }
+    })
+    allBtn.on_click(func() {
+        table.check_all()
+        update_info(infoLbl, table, "")
+        update_buttons(rmBtn, dlBtn, table)
+        SDL3.markFrameRedraw()
+    })
+    noneBtn.on_click(func() {
+        table.uncheck_all()
+        update_info(infoLbl, table, "")
+        update_buttons(rmBtn, dlBtn, table)
+        SDL3.markFrameRedraw()
+    })
+    rmBtn.on_click(func() {
+        Array[int] idxs = table.get_checked_rows()
+        if idxs.len() == 0 { return }
+        int n = idxs.len()
+        gItems = fav.remove_indices(gItems, idxs)
+        fill_table(table)
+        string note = ""
+        if fav.saveall(gItems) {
+            note = "　已移除 " + _str(n) + " 首收藏"
+            if onChanged != null { onChanged() }
+        } else {
+            note = "　收藏保存失败：" + fav.store_path()
+        }
+        update_info(infoLbl, table, note)
+        update_buttons(rmBtn, dlBtn, table)
+        SDL3.markFrameRedraw()
+    })
+    dlBtn.on_click(func() {
+        Array[srow.SongRow] rows = checked_rows(table)
+        if rows.len() == 0 { return }
+        ov.close()                            // 先收起浮层，别挡着下载窗口 ✓
+        if onDownload != null { onDownload(rows) }
+    })
+    closeBtn.on_click(func() { ov.close() })
+
+    // ---- 装进 body ----
+    body.add(table, {grow: 1, shrink: 1, align: 3})
+    var bot = SDL3.createHBox({h: 32, pad_x: 0, pad_y: 0, spacing: 10})
+    bot.add(rmBtn, {grow: 0, shrink: 0, basis: 96, align: 3})
+    Label favHint = SDL3.createLabel({text: "双击某行即可播放（从这首起播整张收藏列表）", font_size: 11, text_color: ui.tx_hint()})
+    ui.reg_label(favHint, "hint")
+    bot.add(favHint, {grow: 1, shrink: 1, align: 1})
+    bot.add(dlBtn, {grow: 0, shrink: 0, basis: 104, align: 3})
+    bot.add(closeBtn, {grow: 0, shrink: 0, basis: 76, align: 3})
+    body.add(bot, {grow: 0, shrink: 0, align: 3})
+
+    // 初次填充
+    fill_table(table)
+    update_info(infoLbl, table, "")
+    update_buttons(rmBtn, dlBtn, table)
+    return body
+}

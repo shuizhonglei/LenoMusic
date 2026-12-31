@@ -30,6 +30,7 @@ import files
 import "WebNet" as net
 import "web_gzip" as gzip
 import "web_charset" as charsets
+import "./netcfg.leno" as netcfg   // ★ 2026-12-28：TLS 策略收敛
 
 use net.(Response, HttpClient)
 // ★ 2026-11-09（P2）：解压返回值改成 Result[Inflated]
@@ -110,7 +111,7 @@ export func fetchlyric(string songid): string {
     if not client.isOk() { return "" }
     client.setUserAgent(LYRIC_UA)
     client.setTimeout(15000)
-    client.setSSLVerify(false, false)
+    netcfg.harden(client)
     client.addHeaders(["Referer: " + LYRIC_REFERER])
     Response resp = client.get(LYRIC_URL + lyricparams(songid))
     string text = ""
@@ -188,7 +189,7 @@ export func fetchlyric_lrcx(string songid): string {
     if not client.isOk() { return "" }
     client.setUserAgent(LYRIC_UA)
     client.setTimeout(15000)
-    client.setSSLVerify(false, false)
+    netcfg.harden(client)
     client.addHeaders(["Referer: " + LYRIC_REFERER])
     Response resp = client.get(LYRIC_URL + lyricparams_lrcx(songid))
     string inner = ""
@@ -305,7 +306,8 @@ export func savelyric_mode(string songid, string targetpath, string mode): int {
         return 0
     }
     if wordy and mode != "trans" and filtered.find("<") >= 0 and filtered != clean {
-        string side = targetpath.take(0, targetpath.len() - 5) + ".lrcx"
+        // ★ v18：`.lrc` 扩展名 4 个字符 ⇒ 基名要 take(0, len-4)；原来写 len-5 会把歌名末字砍掉（旁车永远对不上 ✗）
+        string side = targetpath.take(0, targetpath.len() - 4) + ".lrcx"
         try {
             files.write(side, filtered)
         } catch e {

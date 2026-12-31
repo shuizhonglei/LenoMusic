@@ -1,0 +1,60 @@
+// migu_lyric.leno — 咪咕歌词（取 listen 响应里的 lrcUrl，再 GET 下来）
+//
+// 实测：lrcUrl 指向的是标准 LRC 文本（UTF-8、无 BOM、\n 换行、无译文混排；如
+//   `[00:01.00]歌曲名 晴天` / `[00:32.15]透明的这片蔚蓝海洋`）⇒ 落盘前补 BOM + 转 CRLF（与另几源同口径 ✓）
+// 入口收**整行 id**（复合串 `<contentId>#<copyrightId>`）⇒ 现取一次 listen 拿 lrcUrl（即时效无关，也不入行 ✓）
+import files
+import "WebNet" as net
+import "./migu_core.leno" as migu
+import "./netcfg.leno" as netcfg   // ★ 2026-12-28：TLS 策略收敛
+
+use net.(HttpClient)
+use net.(Response)
+
+const BOM = "\uFEFF"
+
+func to_crlf(string s): string {
+    string out = ""
+    for s.lines() to ln {
+        if ln == "" { continue }
+        out = out + ln + "\r\n"
+    }
+    return out
+}
+
+// 取歌词文本（已补 BOM、CRLF；失败 / 无歌词 ⇒ ""）
+export func fetchlyric(string songid): string {
+    HttpClient client = net.createClient()
+    defer client.close()
+    if not client.isOk() { return "" }
+    client.setUserAgent(migu.useragent())
+    client.replaceHeaders(migu.headers())
+    client.setTimeout(20000)
+    netcfg.harden(client)
+    string out = ""
+    try {
+        string lrcUrl = migu.getlrcurl(client, songid)
+        if lrcUrl.starts_with("http") {
+            Response resp = client.get(lrcUrl)
+            if resp.ok() {
+                string lrc = resp.body
+                if lrc != "" { out = BOM + to_crlf(lrc.replace("\r\n", "\n")) }
+            }
+        }
+    } catch e {
+        out = ""
+    }
+    return out
+}
+
+// 取歌词并写到 targetpath（返回写入字节数；0 = 没有歌词/取失败/写不进去）
+export func savelyric(string songid, string targetpath): int {
+    string text = fetchlyric(songid)
+    if text == "" { return 0 }
+    try {
+        files.write(targetpath, text)
+    } catch e {
+        return 0
+    }
+    return text.byte_len()
+}

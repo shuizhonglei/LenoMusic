@@ -1,0 +1,83 @@
+// test_mv_cache.leno — MV 预加载缓存纯逻辑回归（离线，不碰磁盘/网络 ✓）
+//   ★ v30：缓存记录统一为具名结构体 MvCacheEntry
+// 跑：leno.exe test\test_mv_cache.leno
+import "../mv_cache.leno" as mc
+import times
+
+int passed = 0
+int failed = 0
+
+func check(string name, bool ok) {
+    if ok {
+        passed = passed + 1
+        print("  PASS  " + name + "\n")
+    } else {
+        failed = failed + 1
+        print("  FAIL  " + name + "\n")
+    }
+}
+
+func checkeq(string name, string got, string want) {
+    bool ok = got == want
+    check(name, ok)
+    if not ok { print("       got  = " + got + " / want = " + want + "\n") }
+}
+
+main() {
+    // 键规范化 / 关键词拼装
+    checkeq("make_kw 普通", mc.make_kw("晴天", "周杰伦"), "晴天 - 周杰伦")
+    checkeq("make_kw 名字已含歌手", mc.make_kw("周杰伦 - 晴天", "周杰伦"), "周杰伦 - 晴天")
+    checkeq("entry_key 大小写空格", mc.entry_key(" 晴天 - 周杰伦 "), "晴天|周杰伦")
+    checkeq("entry_key 无歌手", mc.entry_key("晴天"), "晴天|")
+
+    int now = 1000000
+    Array[mc.MvCacheEntry] items = []
+    items = mc.put(items, "晴天 - 周杰伦", "周杰伦《晴天》官方MV", "周杰伦", "哔哩哔哩", "1080", "1080P", 269.5, "https://x/1080.mp4", now)
+    checkeq("put 后长度", _str(items.len()), "1")
+    checkeq("quality 数值化", _str(items[0].quality), "1080")
+    checkeq("duration 保留", _str(items[0].dur), "269.5")
+
+    var e = mc.lookup(items, "晴天 - 周杰伦")
+    check("lookup 精确命中", e.key != "")
+    checkeq("lookup 标题", e.title, "周杰伦《晴天》官方MV")
+    checkeq("lookup 直链", e.url, "https://x/1080.mp4")
+    check("hit fresh", mc.is_hit_fresh(e, now + 1000))
+    check("hit 过期", not mc.is_hit_fresh(e, now + mc.HIT_TTL_MS + 1))
+    check("miss 判断", not mc.is_miss_fresh(e, now + 1000))
+
+    // 歌手顺序颠倒（文件名 周杰伦 - 晴天）也能命中
+    var e2 = mc.lookup(items, "周杰伦 - 晴天")
+    check("lookup 颠倒顺序命中", e2.key != "" and e2.title == "周杰伦《晴天》官方MV")
+    // 只给歌名（无歌手）也能按歌名兜底命中
+    var e3 = mc.lookup(items, "晴天")
+    check("lookup 仅歌名命中", e3.key != "" and e3.url == "https://x/1080.mp4")
+    // 不同歌不命中
+    check("lookup 其它歌不命中", mc.lookup(items, "夜曲 - 周杰伦").key == "")
+
+    // 覆盖同一首不增加条目
+    items = mc.put(items, "晴天 - 周杰伦", "晴天 720P", "周杰伦", "头条视频", "720", "720P", 260.0, "https://x/720.mp4", now + 5000)
+    checkeq("覆盖后长度", _str(items.len()), "1")
+    var e4 = mc.lookup(items, "晴天 - 周杰伦")
+    checkeq("覆盖后直链", e4.url, "https://x/720.mp4")
+
+    // 暂无 MV 缓存：未过期前命中 miss；过期后可重搜
+    Array[mc.MvCacheEntry] items2 = []
+    items2 = mc.put_miss(items2, "不存在的歌 - 某人", now)
+    var em = mc.lookup(items2, "不存在的歌 - 某人")
+    check("miss 条目命中", em.key != "" and not em.found)
+    check("miss fresh", mc.is_miss_fresh(em, now + 1000))
+    check("miss 过期", not mc.is_miss_fresh(em, now + mc.MISS_TTL_MS + 1))
+    check("miss 不算 hit", not mc.is_hit_fresh(em, now + 1000))
+
+    // drop 清除
+    Array[mc.MvCacheEntry] items3 = mc.drop(items, "晴天 - 周杰伦")
+    checkeq("drop 后长度", _str(items3.len()), "0")
+    check("drop 后不命中", mc.lookup(items3, "晴天 - 周杰伦").key == "")
+
+    // 时间戳缺失/为 0 ⇒ 视为过期
+    var old = new mc.MvCacheEntry(key = "晴天|周杰伦", kw = "晴天 - 周杰伦", found = true, url = "https://x", ts = 0)
+    check("ts=0 不算 fresh", not mc.is_hit_fresh(old, now))
+
+    print("\n通过 " + _str(passed) + " / 失败 " + _str(failed) + "\n")
+    if failed > 0 { _exit(1) }
+}

@@ -1,0 +1,510 @@
+// ui_theme.leno — v25 双主题视觉规范（深空极光 / 晨雾极光）+ 运行时换肤助手
+//   · 配色集中在本文件：深色 = v24 深空极光；浅色 = 晨雾极光（雾白分层底 + 极光蓝主色）
+//   · 运行时切换顺序（主程序 applyThemeNow 统一调）：
+//       1) ui.set_active("light"|"dark")  → 2) win.applyThemeAll(ui.current_theme())
+//       → 3) ui.reapply_styles()（重放按钮/标签/输入框边框/标题栏/透明画布）
+//   · 框架 applyTheme 会覆盖自绘控件配色，所以 btn_* / reg_label / style_edit / title_* / scroll_clear
+//     都做「登记 + 当场套色」，reapply_styles 再按当前主题逐组重放
+import "SDL3" as SDL3
+import "Win32" as Win32
+use SDL3.(Theme, Button, Label, Edit, TitleBar, ScrollView, Canvas, Color)
+import "./debug_flags.leno" as dbg
+
+// ==================== 当前生效主题 ====================
+var gActive = "dark"            // "dark" | "light"（跟随系统时由主程序解析成当前有效值）
+int gFakeSysLight = -1          // 自检钩子：-1=读真实注册表；0/1=模拟系统深/浅（仅 DTHEME_SYS/DTHEME_FLIP_AT 使用）
+
+export func is_light(): bool { return gActive == "light" }
+export func active_mode(): string { return gActive }
+
+export func set_active(string effective) {
+    if effective == "light" { gActive = "light" } else { gActive = "dark" }
+}
+
+// 启动时调用一次：若测试设置了 DTHEME_SYS=light|dark，则记成模拟系统明暗
+export func debug_seed_sys() {
+    if dbg.ENABLE_DEBUG_HOOKS {
+        string v = _env_or("DTHEME_SYS", "")
+        if v == "light" { gFakeSysLight = 1 }
+        eif v == "dark" { gFakeSysLight = 0 }
+    }
+}
+
+// 自检用：翻转模拟的系统明暗（只有 DTHEME_FLIP_AT 触发，正常使用永不调用）
+export func debug_flip_sys() {
+    if dbg.ENABLE_DEBUG_HOOKS {
+        if gFakeSysLight == 1 { gFakeSysLight = 0 } else { gFakeSysLight = 1 }
+    }
+}
+
+// 只读检测 Windows 当前是否为「浅色应用模式」：HKCU\...\Themes\Personalize\AppsUseLightTheme（1=浅色，0=深色）
+//   非 Windows / 打不开键 / 读不到值 / 异常 ⇒ 一律按深色（安全兜底，不抛异常）
+export func system_is_light(): bool {
+    if dbg.ENABLE_DEBUG_HOOKS {
+        if gFakeSysLight >= 0 { return gFakeSysLight == 1 }
+    }
+    if _os() != "windows" { return false }
+    try {
+        var ok = Win32.regOpenKey(Win32.HKEY_CURRENT_USER,
+                                  "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                                  Win32.KEY_READ)
+        if ok.errorCode != 0 { return false }
+        var r = Win32.regReadDword(ok.handle, "AppsUseLightTheme")
+        Win32.regCloseKey(ok.handle)
+        if r.errorCode != 0 { return false }
+        return r.value != 0
+    } catch e {
+        return false
+    }
+}
+
+// 设置值 → 当前有效主题（"dark" / "light"）；"system" 时实时读系统明暗
+export func resolve_mode(string setting): string {
+    if setting == "light" { return "light" }
+    if setting == "system" {
+        if system_is_light() { return "light" }
+        return "dark"
+    }
+    return "dark"
+}
+
+// ==================== 框架级 Theme（表格/输入框/复选框/下拉/列表/页签/默认按钮）====================
+export func dark_theme(): Theme {
+    Theme t = new Theme()
+    t.name = "aurora"
+    t.bg = #0B1426FF
+    t.bgAlt = #101C30FF
+    t.bgInput = #0E1A2EFF
+    t.bgHover = #172A46FF
+    t.bgSel = #1D3B68FF
+    t.bgZebra = #0F1A2EFF
+    t.bgHeader = #13233FFF
+    t.txt = #EEF4FFFF
+    t.txtInput = #E8F0FFFF
+    t.txtOnAccent = #FFFFFFFF
+    t.txtDim = #8AA2C4FF
+    t.txtHeader = #A8BDD9FF
+    t.accent = #4C9EFFFF
+    t.accentFocus = #72C6FFFF
+    t.accentBright = #67B7FFFF
+    t.border = #314B76FF
+    t.sep = #1D3152FF
+    t.sb = #3D5B88FF
+    t.btnPrimary = #2F7DF6FF
+    t.btnDanger = #C93B45FF
+    t.btnSuccess = #0E9F7FFF
+    t.btnWarning = #E8A33AFF
+    t.btnDark = #182A47FF
+    t.tipBg = #0D182CFF
+    t.tipTxt = #EEF4FFFF
+    t.tipBrd = #3A5B8FFF
+    t.toastBg = #0C182CFF
+    t.toastTxt = #F2F7FFFF
+    t.toastBrd = #4F8CE0FF
+    return t
+}
+
+// 浅色「晨雾极光」：雾白分层底 + 极光蓝主色（高对比深字，蓝系边框与悬停）
+export func light_theme(): Theme {
+    Theme t = new Theme()
+    t.name = "aurora_light"
+    t.bg = #F2F6FCFF
+    t.bgAlt = #FFFFFFFF
+    t.bgInput = #FFFFFFFF
+    t.bgHover = #E3EDFBFF
+    t.bgSel = #CFE2FFFF
+    t.bgZebra = #F8FAFEFF
+    t.bgHeader = #E3EEFCFF
+    t.txt = #16263DFF
+    t.txtInput = #16263DFF
+    t.txtOnAccent = #FFFFFFFF
+    t.txtDim = #627795FF
+    t.txtHeader = #3E5778FF
+    t.accent = #2563EBFF
+    t.accentFocus = #1D4ED8FF
+    t.accentBright = #3B82F6FF
+    t.border = #C4D5EAFF
+    t.sep = #D9E4F3FF
+    t.sb = #AFC3DCFF
+    t.btnPrimary = #2563EBFF
+    t.btnDanger = #C43D52FF
+    t.btnSuccess = #0C9175FF
+    t.btnWarning = #D98A1CFF
+    t.btnDark = #4A648CFF
+    t.tipBg = #FFFFFFFF
+    t.tipTxt = #16263DFF
+    t.tipBrd = #C4D5EAFF
+    t.toastBg = #FFFFFFFF
+    t.toastTxt = #16263DFF
+    t.toastBrd = #7FA9EEFF
+    return t
+}
+
+export func current_theme(): Theme {
+    if is_light() { return light_theme() }
+    return dark_theme()
+}
+
+// ==================== 自绘 / 标题栏 / 文本色语义 ====================
+export func title_bg(): Color { if is_light() { return #FFFFFFFF } return #070C18FF }
+export func title_text(): Color { if is_light() { return #16263DFF } return #EEF4FFFF }
+export func title_icon(): Color { if is_light() { return #3E5778FF } return #A8C6F2FF }
+export func title_sep(): Color { if is_light() { return #D9E4F3FF } return #1E3152FF }
+export func title_hover(): Color { if is_light() { return #E6F0FEFF } return #15233DFF }
+export func title_close(): Color { if is_light() { return #C93B45FF } return #C93B45FF }
+
+export func tx_title(): Color { if is_light() { return #0F1E33FF } return #F2F7FFFF }
+export func tx_soft(): Color { if is_light() { return #3E5778FF } return #B5C6DFFF }
+export func tx_sub(): Color { if is_light() { return #5C7190FF } return #93A9C9FF }
+export func tx_artist(): Color { if is_light() { return #5C7190FF } return #93ABCCFF }
+export func tx_time(): Color { if is_light() { return #5C7190FF } return #9BB4D8FF }
+export func tx_hint(): Color { if is_light() { return #697E99FF } return #7088AAFF }
+export func tx_status(): Color { if is_light() { return #405A7CFF } return #BDD0EBFF }
+export func tx_stat(): Color { if is_light() { return #5C7190FF } return #8FA8CBFF }
+export func tx_dim(): Color { if is_light() { return #5C7190FF } return #9CB3D4FF }
+export func tx_bar_hint(): Color { if is_light() { return #6B80A0FF } return #86A6D0FF }
+
+export func input_bg(): Color { if is_light() { return #FFFFFFFF } return #0E1A2EFF }
+export func input_border(): Color { if is_light() { return #C4D5EAFF } return #314B76FF }
+// 播放条玻璃底板
+export func panel_top(): Color { if is_light() { return #FFFFFFFF } return #152841FF }
+export func panel_bottom(): Color { if is_light() { return #E7F0FCFF } return #0D182EFF }
+export func panel_border(): Color { if is_light() { return #BFD3ECFF } return #2C4B79FF }
+export func panel_sheen_a(): Color { if is_light() { return #FFFFFF00 } return #7DB9FF00 }
+export func panel_sheen_b(): Color { if is_light() { return #FFFFFFE6 } return #7DB9FF38 }
+
+// 图标按钮
+export func icon_hover(): Color { if is_light() { return #E2EDFDFF } return #1E3354FF }
+export func icon_pressed(): Color { if is_light() { return #CBDDF8FF } return #14243CFF }
+export func icon_active_bg(): Color { if is_light() { return #D6E6FFFF } return #254C86FF }
+export func icon_active_hover(): Color { if is_light() { return #C3DAFFFF } return #3263A8FF }
+export func icon_active_pressed(): Color { if is_light() { return #B5D0FAFF } return #1B3A68FF }
+
+// 进度条自绘
+export func seek_track(): Color { if is_light() { return #D7E3F4FF } return #223A5AFF }
+export func seek_fill(): Color { if is_light() { return #2F7DF6FF } return #3F95FFFF }
+export func seek_shine(): Color { if is_light() { return #FFFFFF80 } return #8EC4FF38 }
+export func seek_top(): Color { if is_light() { return #7EB6FFFF } return #8FD0FFFF }
+export func seek_knob(): Color { if is_light() { return #FFFFFFFF } return #F4FAFFFF }
+export func seek_knob_in(): Color { if is_light() { return #2563EBFF } return #3F95FFFF }
+export func seek_glow(): Color { if is_light() { return #3B82F666 } return #4D9EFF57 }
+export func seek_ripple(float t): Color {
+    float f = 0.58 * (1.0 - t)
+    if f < 0.0 { f = 0.0 }
+    int a = _int(f * 255.0)
+    if is_light() { return SDL3.withAlpha(#2F7DF6FF, a) }
+    return SDL3.withAlpha(#4D9EFFFF, a)
+}
+
+// 歌词浮层（全屏分支仍用固定深色沉浸配色，不读这里）
+export func lyric_card(): Color { if is_light() { return #FFFFFFFF } return #111E35FF }
+export func lyric_border(): Color { if is_light() { return #C6D8EEFF } return #2F4D7BFF }
+export func lyric_empty_cur(): Color { if is_light() { return #4A6184FF } return #9CB3D3FF }
+export func lyric_empty_sub(): Color { if is_light() { return #7387A3FF } return #7189ACFF }
+export func lyric_cur_wait(): Color { if is_light() { return #5C7393FF } return #8FA5C4FF }
+export func lyric_cur_sung(): Color { if is_light() { return #14233AFF } return #F2F5FAFF }
+export func lyric_next(): Color { if is_light() { return #415A7EFF } return #829BBEFF }
+export func lyric_far(): Color { if is_light() { return #7086A4CC } return #647A99AA }
+export func lyric_stage(): Color { if is_light() { return #7387A3FF } return #7F97B8FF }
+export func lyric_back_bg(): Color { if is_light() { return #DCE9FFFF } return #3D70C76B }
+export func lyric_back_tx(): Color { if is_light() { return #1D4ED8FF } return #D6E6FFFF }
+export func lyric_btn_bg(): Color { if is_light() { return #DCE9FFFF } return #3D8AF552 }
+export func lyric_btn_tx(): Color { if is_light() { return #1D4ED8FF } return #9CCBFFFF }
+export func lyric_pin_off_bg(): Color { if is_light() { return #E8EEF8FF } return #426BA34D }
+export func lyric_pin_off_tx(): Color { if is_light() { return #4C6487FF } return #B3C6E0FF }
+export func lyric_right_track(): Color { if is_light() { return #D5E2F3FF } return #426BA361 }
+export func lyric_right_fill(): Color { if is_light() { return #2F7DF6FF } return #57ADFFEB }
+// 全屏分支固定用深色沉浸色；主界面浮层随主题 —— 直接按 fsMode 取，避免 int/Color 三元类型不一致
+export func lyric_cur_wait_of(bool fs): Color { if fs { return #B8CCE8FF } return lyric_cur_wait() }
+export func lyric_cur_sung_of(bool fs): Color { if fs { return #FFFFFFFF } return lyric_cur_sung() }
+export func lyric_next_of(bool fs): Color { if fs { return #A2B9D8FF } return lyric_next() }
+export func lyric_far_of(bool fs): Color { if fs { return #6E86A8FF } return lyric_far() }
+export func lyric_stage_of(bool fs): Color { if fs { return #7F97B8FF } return lyric_stage() }
+
+export func lyric_fade(float fa): Color {
+    int a = _int(fa * 255.0)
+    if a < 0 { a = 0 }
+    if a > 255 { a = 255 }
+    if is_light() { return SDL3.withAlpha(#FFFFFFFF, a) }
+    return SDL3.withAlpha(#111E35FF, a)
+}
+export func lyric_bar(float a): Color {
+    float f = 0.35 + 0.65 * a
+    int al = _int(f * 255.0)
+    if is_light() { return SDL3.withAlpha(#2563EBFF, al) }
+    return SDL3.withAlpha(#4D9EFFFF, al)
+}
+
+// ★ v26：小窗显示背景图时的深色玻璃配色（深/浅主题都走这套，保证图片上的歌词与药丸可读）
+export func lyric_bg_border(): Color { if is_light() { return #B4CDF0D0 } return #6E9FD6B0 }
+export func lyric_back_bg_of(bool onBg): Color { if onBg { return #3D70C7A0 } return lyric_back_bg() }
+export func lyric_back_tx_of(bool onBg): Color { if onBg { return #EAF4FFFF } return lyric_back_tx() }
+export func lyric_btn_bg_of(bool onBg): Color { if onBg { return #3D8AF56B } return lyric_btn_bg() }
+export func lyric_btn_tx_of(bool onBg): Color { if onBg { return #EAF4FFFF } return lyric_btn_tx() }
+export func lyric_pin_off_bg_of(bool onBg): Color { if onBg { return #2E4E7A8A } return lyric_pin_off_bg() }
+export func lyric_pin_off_tx_of(bool onBg): Color { if onBg { return #D6E3F5FF } return lyric_pin_off_tx() }
+export func lyric_right_track_of(bool onBg): Color { if onBg { return #FFFFFF4D } return lyric_right_track() }
+export func lyric_right_fill_of(bool onBg): Color { if onBg { return #8BD0FFFF } return lyric_right_fill() }
+// ★ 2026-12-29：歌词浮层底部进度条时间文字色（有背景图时统一浅色，保证可读）
+export func lyric_seek_tx_of(bool onBg): Color { if onBg { return #E6F1FFE6 } return tx_time() }
+export func lyric_bar_of(bool onBg, float a): Color {
+    if onBg {
+        float f = 0.35 + 0.65 * a
+        int al = _int(f * 255.0)
+        if al < 0 { al = 0 }
+        if al > 255 { al = 255 }
+        return SDL3.withAlpha(#66B7FFFF, al)
+    }
+    return lyric_bar(a)
+}
+
+// ==================== 按钮样式（登记 + 当场套色；换肤后统一重放）====================
+Array[Button] gPrimaryBtns = []
+Array[Button] gSuccessBtns = []
+Array[Button] gSecondaryBtns = []
+Array[Button] gSoftBtns = []
+Array[Button] gDangerBtns = []
+Array[Button] gIconBtns = []
+Array[Button] gPlayBtns = []
+Array[Label] gLbls = []
+Array[string] gLblRoles = []
+Array[Edit] gEdits = []
+Array[TitleBar] gTitles = []
+Array[ScrollView] gScrolls = []
+Array[Canvas] gCanvases = []
+
+func apply_btn_primary(Button b) {
+    if is_light() {
+        b.set_bg_color(#2563EBFF)
+        b.set_hover_color(#3B82F6FF)
+        b.set_pressed_color(#1D4ED8FF)
+        b.set_text_color(#FFFFFFFF)
+        b.set_border_color(#93C5FDE6)
+    } else {
+        b.set_bg_color(#2F7DF6FF)
+        b.set_hover_color(#4D96FFFF)
+        b.set_pressed_color(#2265D4FF)
+        b.set_text_color(#FFFFFFFF)
+        b.set_border_color(#8AC3FFB8)
+    }
+    b.set_border(true)
+    b.set_shadow(false)
+    b.set_radius(7.0)
+}
+
+export func btn_primary(Button b) {
+    gPrimaryBtns.add(b)
+    apply_btn_primary(b)
+}
+
+func apply_btn_success(Button b) {
+    if is_light() {
+        b.set_bg_color(#0C9175FF)
+        b.set_hover_color(#0FA98BFF)
+        b.set_pressed_color(#0A7862FF)
+        b.set_text_color(#FFFFFFFF)
+        b.set_border_color(#6AD9C0D9)
+    } else {
+        b.set_bg_color(#0E9F7FFF)
+        b.set_hover_color(#1BBE9BFF)
+        b.set_pressed_color(#0B8168FF)
+        b.set_text_color(#FFFFFFFF)
+        b.set_border_color(#6BE5CCB0)
+    }
+    b.set_border(true)
+    b.set_shadow(false)
+    b.set_radius(7.0)
+}
+
+export func btn_success(Button b) {
+    gSuccessBtns.add(b)
+    apply_btn_success(b)
+}
+
+func apply_btn_secondary(Button b) {
+    if is_light() {
+        b.set_bg_color(#FFFFFFFF)
+        b.set_hover_color(#EAF2FFFF)
+        b.set_pressed_color(#D9E7FAFF)
+        b.set_text_color(#274569FF)
+        b.set_border_color(#C4D5EAFF)
+    } else {
+        b.set_bg_color(#182A47FF)
+        b.set_hover_color(#243E68FF)
+        b.set_pressed_color(#122039FF)
+        b.set_text_color(#DCE8FFFF)
+        b.set_border_color(#35547FFF)
+    }
+    b.set_border(true)
+    b.set_shadow(false)
+    b.set_radius(7.0)
+}
+
+export func btn_secondary(Button b) {
+    gSecondaryBtns.add(b)
+    apply_btn_secondary(b)
+}
+
+func apply_btn_soft(Button b) {
+    if is_light() {
+        b.set_bg_color(#EAF2FFFF)
+        b.set_hover_color(#DBE9FFFF)
+        b.set_pressed_color(#C7DBF8FF)
+        b.set_text_color(#1D4ED8FF)
+        b.set_border_color(#B7CFF2FF)
+    } else {
+        b.set_bg_color(#1D3559FF)
+        b.set_hover_color(#294A7BFF)
+        b.set_pressed_color(#162946FF)
+        b.set_text_color(#D9E9FFFF)
+        b.set_border_color(#3F6398FF)
+    }
+    b.set_border(true)
+    b.set_shadow(false)
+    b.set_radius(7.0)
+}
+
+export func btn_soft(Button b) {
+    gSoftBtns.add(b)
+    apply_btn_soft(b)
+}
+
+func apply_btn_danger(Button b) {
+    if is_light() {
+        b.set_bg_color(#FDECF0FF)
+        b.set_hover_color(#FAD7DEFF)
+        b.set_pressed_color(#F6C3CDFF)
+        b.set_text_color(#B4233AFF)
+        b.set_border_color(#EFB2BFFF)
+    } else {
+        b.set_bg_color(#34212DFF)
+        b.set_hover_color(#512D41FF)
+        b.set_pressed_color(#281822FF)
+        b.set_text_color(#FFC5D2FF)
+        b.set_border_color(#6E3C52FF)
+    }
+    b.set_border(true)
+    b.set_shadow(false)
+    b.set_radius(7.0)
+}
+
+export func btn_danger(Button b) {
+    gDangerBtns.add(b)
+    apply_btn_danger(b)
+}
+
+func apply_btn_icon(Button b) {
+    b.set_bg_color(#00000000)
+    b.set_hover_color(icon_hover())
+    b.set_pressed_color(icon_pressed())
+    b.set_border(false)
+    b.set_shadow(false)
+    b.set_radius(9.0)
+}
+
+export func btn_icon(Button b) {
+    gIconBtns.add(b)
+    apply_btn_icon(b)
+}
+
+func apply_btn_play(Button b) {
+    if is_light() {
+        b.set_bg_color(#2563EBFF)
+        b.set_hover_color(#3B82F6FF)
+        b.set_pressed_color(#1D4ED8FF)
+        b.set_border_color(#9CCEFFFF)
+    } else {
+        b.set_bg_color(#2F7DF6FF)
+        b.set_hover_color(#4D96FFFF)
+        b.set_pressed_color(#2265D4FF)
+        b.set_border_color(#9CCEFFFF)
+    }
+    b.set_border(true)
+    b.set_shadow(false)
+    b.set_radius(15.0)
+}
+
+export func btn_play(Button b) {
+    gPlayBtns.add(b)
+    apply_btn_play(b)
+}
+
+// ==================== 标签 / 输入框 / 标题栏 / 滚动区 / 透明画布 登记 ====================
+func lbl_color(string role): Color {
+    if role == "title" { return tx_title() }
+    if role == "soft" { return tx_soft() }
+    if role == "sub" { return tx_sub() }
+    if role == "artist" { return tx_artist() }
+    if role == "time" { return tx_time() }
+    if role == "hint" { return tx_hint() }
+    if role == "status" { return tx_status() }
+    if role == "stat" { return tx_stat() }
+    return tx_dim()
+}
+
+export func reg_label(Label l, string role) {
+    gLbls.add(l)
+    gLblRoles.add(role)
+    l.set_text_color(lbl_color(role))
+}
+
+export func style_edit(Edit e) {
+    gEdits.add(e)
+    e.set_bg_color(input_bg())
+    e.set_border_color(input_border())
+    e.set_text_color(if is_light() then #16263DFF else #E8F0FFFF)
+}
+
+func apply_title(TitleBar tb) {
+    tb.set_bg_color(title_bg())
+    tb.set_text_color(title_text())
+    tb.set_icon_color(title_icon())
+    tb.set_separator_color(title_sep())
+    tb.set_hover_color(title_hover())
+    tb.set_close_hover_color(title_close())
+}
+
+export func title_primary(TitleBar tb) {
+    gTitles.add(tb)
+    apply_title(tb)
+}
+
+export func title_dialog(TitleBar tb) {
+    gTitles.add(tb)
+    apply_title(tb)
+}
+
+export func scroll_clear(ScrollView sv) {
+    gScrolls.add(sv)
+    sv.set_bg_color(#00000000)
+}
+
+export func canvas_clear(Canvas c) {
+    gCanvases.add(c)
+    c.set_bg_color(#00000000)
+}
+
+// 换肤后统一重放（必须在对应窗口 applyThemeAll 之后调；可从主程序对多个窗口反复调）
+export func reapply_styles() {
+    for gPrimaryBtns to b { apply_btn_primary(b) }
+    for gSuccessBtns to b { apply_btn_success(b) }
+    for gSecondaryBtns to b { apply_btn_secondary(b) }
+    for gSoftBtns to b { apply_btn_soft(b) }
+    for gDangerBtns to b { apply_btn_danger(b) }
+    for gIconBtns to b { apply_btn_icon(b) }
+    for gPlayBtns to b { apply_btn_play(b) }
+    int i = 0
+    while i < gLbls.len() {
+        gLbls[i].set_text_color(lbl_color(gLblRoles[i]))
+        i = i + 1
+    }
+    for gEdits to e {
+        e.set_bg_color(input_bg())
+        e.set_border_color(input_border())
+        e.set_text_color(if is_light() then #16263DFF else #E8F0FFFF)
+    }
+    for gTitles to tb { apply_title(tb) }
+    for gScrolls to sv { sv.set_bg_color(#00000000) }
+    for gCanvases to c { c.set_bg_color(#00000000) }
+    SDL3.markFrameRedraw()
+}

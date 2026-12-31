@@ -1,0 +1,125 @@
+// common_util.leno — 跨模块公共小工具（2026-12-28：重复实现收敛）
+//
+// 收敛对象（全仓各只保留本文件一处定义）：
+//   · httpGet / httpGetH / httpGetMobile（原 mv_core 三份 + fs_bg 一份）
+//   · totalfromrange（原 dl_engine / thirdparty 两份）
+//   · lrc_has_time / file_timed（原 dl_engine / dl_flow 两份同算法）
+//   · hasflag（原 dl_engine / dl_window 两份）
+// 设计：纯工具模块，不 import 任何业务模块；TLS 策略统一走 netcfg.harden ✓
+import strings
+import files
+import "WebNet" as net
+import "./netcfg.leno" as netcfg
+use net.(HttpClient, Response)
+
+export const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+export const UA_MOBILE = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"
+export const HTTP_TIMEOUT_MS = 15000
+
+// 通用文本 GET：UA / Referer / Cookie / 超时均可指定；失败返回 ""
+export func httpGetText(string url, string referer, string cookie, string ua, int timeoutMs): string {
+    HttpClient c = net.createClient()
+    defer c.close()
+    c.setUserAgent(ua)
+    c.setTimeout(timeoutMs)
+    netcfg.harden(c)
+    if referer != "" { c.addHeaders(["Referer: " + referer]) }
+    if cookie != "" { c.addHeaders(["Cookie: " + cookie]) }
+    try {
+        Response resp = c.get(url)
+        if not resp.ok() { return "" }
+        return resp.body
+    } catch e {
+        return ""
+    }
+}
+
+export func httpGetH(string url, string referer, string cookie): string {
+    return httpGetText(url, referer, cookie, UA, HTTP_TIMEOUT_MS)
+}
+
+export func httpGet(string url, string referer): string {
+    return httpGetH(url, referer, "")
+}
+
+// ★ 抖音分享页只在手机 UA 下返回带 _ROUTER_DATA 的 SSR HTML（桌面 UA 会被重定向到 JS 壳页）
+export func httpGetMobile(string url, string referer): string {
+    return httpGetText(url, referer, "", UA_MOBILE, HTTP_TIMEOUT_MS)
+}
+
+// "bytes 0-1048575/26012257" 里的总长；拿不到返回 -1
+export func totalfromrange(string cr): int {
+    if cr == "" { return -1 }
+    int slash = strings.find(cr, "/")
+    if slash < 0 { return -1 }
+    string tail = cr.slice(slash + 1, cr.len()).trim()
+    if tail == "" or tail == "*" { return -1 }
+    // 全是数字才收，否则 -1（响应头里什么脏值都可能有）
+    for tail.byte_len() to i {
+        var b = tail.byte(i)
+        if b is int {
+            if b < 48 or b > 57 { return -1 }
+        }
+    }
+    return _int_or(tail, -1)
+}
+
+// 歌词文件里是否带 [mm:ss] 时间轴（纯文本歌词没法同步滚动 ⇒ 视为无效，要换源重取 ✓）
+export func lrc_has_time(string p): bool {
+    try {
+        if not files.exists(p) { return false }
+        string txt = files.read(p)
+        Array[int] cps = strings.to_codepoints(txt)
+        int i = 0
+        while i + 2 < cps.len() {
+            if cps[i] == 91 {                       // '['
+                int j = i + 1
+                int d = 0
+                while j < cps.len() and cps[j] >= 48 and cps[j] <= 57 {
+                    d = d + 1
+                    j = j + 1
+                }
+                if d > 0 and j < cps.len() and cps[j] == 58 { return true }   // ':'
+            }
+            i = i + 1
+        }
+    } catch e {
+        return false
+    }
+    return false
+}
+
+// flags 里有没有某项（纯字符串数组行协议 ⇒ 跨线程安全 ✓）
+export func hasflag(Array[string] flags, string name): bool {
+    for flags to f {
+        if f == name { return true }
+    }
+    return false
+}
+
+// ★ 2026-12-28：跨线程取消令牌（结构体为引用语义，各任务独立对象，互不干扰）
+//   用法：宿主持令牌 → 超时/换任务时 cancel_token(tok)；线程在多步循环的检查点调 is_cancelled(tok)
+export struct CancelToken {
+    bool cancelled = false
+}
+
+export func new_cancel_token(): CancelToken {
+    return new CancelToken()
+}
+
+export func cancel_token(CancelToken? tok) {
+    if tok is CancelToken => t { t.cancelled = true }
+}
+
+export func is_cancelled(CancelToken? tok): bool {
+    if tok is CancelToken => t { return t.cancelled }
+    return false
+}
+
+// ★ 2026-12-28：显式忽略预期内异常（取代 `catch e { util.ignore(e, "...") }` 占位写法）
+//   默认静默；排查时设 LENOMUSIC_LOG_IGNORED=1 可打印 tag 与原因
+export func ignore(any e, string tag) {
+    if _env_or("LENOMUSIC_LOG_IGNORED", "") == "1" {
+        print("[ignore] " + tag + ": " + _str(e) + "\n")
+    }
+}

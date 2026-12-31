@@ -1,0 +1,62 @@
+// test_fs_bg.leno — 全屏背景图解析的离线回归（纯逻辑、不联网 ✓）
+// 跑：leno.exe test\test_fs_bg.leno
+import "../fs_bg.leno" as fbg
+import strings
+
+int passed = 0
+int failed = 0
+
+func check(string name, bool ok) {
+    if ok {
+        passed = passed + 1
+        print("  PASS  " + name)
+    } else {
+        failed = failed + 1
+        print("  FAIL  " + name)
+    }
+}
+
+func checkeq(string name, string got, string want) {
+    bool ok = got == want
+    check(name, ok)
+    if not ok {
+        print("       got  = " + got + " / want = " + want)
+    }
+}
+
+// 真实样本（字段原样，截掉无关内容）
+const ART_BODY = "{\"result\":{\"artists\":[{\"id\":1,\"name\":\"周杰伦翻唱团\",\"picUrl\":\"http://p.example/wrong.jpg\"},{\"id\":6452,\"name\":\"周杰伦\",\"picUrl\":\"http://p.example/jay.jpg\"}]}}"
+const COVER_BODY = "{\"result\":{\"songs\":[{\"name\":\"晴天\",\"ar\":[{\"name\":\"周杰伦\"}],\"al\":{\"picUrl\":\"http://p.example/cover.jpg\"}}]}}"
+const BING_HTML = "<a m=\"{\"murl&quot;:&quot;https://img.example/a.jpg&quot;}\"></a><a m=\"{\"murl&quot;:&quot;https://img.example/b.png&quot;}\"></a>"
+
+main() {
+    // ① 歌手图：精确匹配优先于包含匹配
+    checkeq("歌手图 精确匹配", fbg.parse_ne_artist(ART_BODY, "周杰伦"), "http://p.example/jay.jpg")
+    checkeq("歌手图 名字对不上 → 空", fbg.parse_ne_artist(ART_BODY, "林俊杰"), "")
+    checkeq("歌手图 坏 JSON → 空", fbg.parse_ne_artist("not json", "周杰伦"), "")
+
+    // ② 专辑封面：歌名+歌手都匹配才收
+    checkeq("专辑封面 命中", fbg.parse_ne_cover(COVER_BODY, "晴天", "周杰伦"), "http://p.example/cover.jpg")
+    checkeq("专辑封面 歌手不对 → 空", fbg.parse_ne_cover(COVER_BODY, "晴天", "林俊杰"), "")
+    checkeq("专辑封面 歌名不对 → 空", fbg.parse_ne_cover(COVER_BODY, "夜曲", "周杰伦"), "")
+
+    // ③ 必应图片直链
+    Array[string] imgs = fbg.parse_bing_images(BING_HTML, 10)
+    check("必应图 张数=2", imgs.len() == 2)
+    checkeq("必应图 第1张", imgs[0], "https://img.example/a.jpg")
+    checkeq("必应图 第2张", imgs[1], "https://img.example/b.png")
+    check("必应图 limit=1", fbg.parse_bing_images(BING_HTML, 1).len() == 1)
+    check("必应图 空页", fbg.parse_bing_images("", 5).len() == 0)
+
+    // ④ 缓存文件名：非法字符转义、截断
+    string cp = fbg.cache_path("D:/x/y", "晴天 - 周杰伦")
+    string noSp = cp.replace(" ", "_")
+    check("缓存名 前缀", cp.starts_with("D:/x/y") or cp.starts_with("D:\\x\\y"))
+    check("缓存名 空格已转义", noSp == cp)
+    check("缓存名 后缀", cp.ends_with(".img"))
+    string longcp = fbg.cache_path("D:/x", "一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十 - 歌手")
+    check("缓存名 截断到 42 字", longcp.len() < 70)
+
+    print("\n==== " + _str(passed) + " passed, " + _str(failed) + " failed ====")
+    if failed > 0 { _exit(1) } else { print("test_fs_bg passed") }
+}

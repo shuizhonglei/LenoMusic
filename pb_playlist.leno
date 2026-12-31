@@ -1,0 +1,270 @@
+// pb_playlist.leno — PlayerBar 歌单浮层与列表菜单（★ 2026-12-28：#23 大文件拆分）
+//
+// 分工：player_bar.leno 只放 PlayerBar 字段、私有回调 setter 与常量；本文件用 extend pbdef.PlayerBar 承载对应方法。
+// 调用方必须 import 所有用到的扩展模块（见 Leno进阶篇 §extend / §跨模块的四个要点）。
+
+import "./player_bar.leno" as pbdef
+import "./timeouts.leno" as tmo
+import "./common_util.leno" as util
+import dirs
+import files
+import maths
+import threads
+import times
+import SDL3
+import "WebNet" as net
+import "Sys" as Sys
+import "sdl_progress" as prgb
+import "./player.leno" as pl
+import "./fs_bg.leno" as fbg
+import "./ui_theme.leno" as ui
+use pl.Player
+use SDL3.(Event, Renderer, Label, Button, Slider, ProgressBar, Canvas, ListBox, AnchorBox, HBox, VBox, Scancode, Font, SDL_Rect, SystemCursor)
+import "./pb_core.leno" as pb_core
+import "./pb_fs_render.leno" as pb_fs_render
+import "./pb_fullscreen.leno" as pb_fullscreen
+
+extend pbdef.PlayerBar {
+
+    func list_items(Player q): Array[string] {
+        Array[string] items = []
+        for q.count() to i { items.add(q.name_at(i)) }
+        return items
+    }
+
+    // 点在某控件矩形里吗（浮层"外面"判定用 ✓）
+
+    // 点在某控件矩形里吗（浮层"外面"判定用 ✓）
+    func build_list_menu(int row) {
+        int n = 0
+        if p is Player => qn { n = qn.count() }
+        lb.clear_context_items()
+        if row >= 0 and row < n {
+            lb.addContextItem({label: "播放这首", id: "play"})
+            lb.addContextItem({label: "复制「歌名 - 歌手」", id: "copy"})
+            lb.addContextSeparator()
+            lb.addContextItem({label: "在资源管理器里定位", id: "reveal"})
+            lb.addContextItem({label: "删除本地文件…", id: "delfile"})
+            lb.addContextSeparator()
+            // ★ 2026-10-18：这一行**没有本地文件**（队列里还没下载）⇒ 定位/删除置灰 ✓
+            //   路径取 `local_file_at`（两种口径统一，见 player.leno ✓）—— 扫目录模式也有路径 ✓
+            bool rowLocal = false
+            if p is Player => qr { rowLocal = (qr.local_file_at(row) != "") }
+            lb.setContextItemEnabled("reveal", rowLocal)
+            lb.setContextItemEnabled("delfile", rowLocal)
+        }
+        lb.addContextItem({label: "打开下载目录", id: "open"})
+        // ★ 2026-10-09（用户要求）：**列表级**的两个动作（任何位置右击都能看到 ✓）
+        //   · 「清空列表」= 清掉播放列表本身（**不动文件** ✓ 与下载窗口的"清空任务列表"同一口径）
+        //   · 「删除全部本地文件…」= 删列表里**已下载**的那些（不可撤销 ⇒ 弹确认框，由宿主做 ✓）
+        //     只删"列表里有的"，不碰下载目录里的其它文件 ✓（没下载的项本来就没文件 ✓）
+        //   ★ 2026-10-18 修（用户实测"有时是禁用状态"✗）：原先只数 `qLocal` ⇒ **扫目录模式**
+        //     每一首都被当成"没下载"（那个模式里 qLocal 本来就是空的）⇒ 永远置灰 ✗
+        //     ⇒ 改问 Player.local_count()（两种口径都算 ✓）
+        int localcnt = 0
+        if p is Player => ql { localcnt = ql.local_count() }
+        lb.addContextSeparator()
+        lb.addContextItem({label: "清空列表（不动文件）", id: "clearall"})
+        lb.addContextItem({label: "删除全部本地文件…", id: "delall"})
+        lb.setContextItemEnabled("clearall", n > 0)          // 列表本来就空 ⇒ 置灰 ✓
+        lb.setContextItemEnabled("delall", localcnt > 0)     // 一个都没下载 ⇒ 置灰 ✓
+        // 右击的正好是**正在播**的那首 ⇒ "播放这首"没意义 ⇒ 置灰 ✓（`ListBox.setContextItemEnabled` ✓）
+        if p is Player => qc {
+            if row == qc.index { lb.setContextItemEnabled("play", false) }
+        }
+    }
+
+    // 菜单项动作分发（row = 右击命中行 ✓ 空白处是 -1 ✓）
+    func on_list_menu(int row, string id) {
+        string rowName = ""
+        string rowPath = ""
+        if p is Player => q {
+            if row >= 0 and row < q.count() {
+                rowName = q.name_at(row)
+                // ★ 2026-10-18：两种口径统一取本地路径（队列模式看 qLocal、扫目录模式看 list ✓）
+                //   先前只读 `q.list[row]` ⇒ 队列模式下 list 往往是空的/旧的 ⇒ 定位/删除拿不到路径 ✗
+                rowPath = q.local_file_at(row)
+            }
+        }
+        if id == "play" {
+            if p is Player => w {
+                if row >= 0 and row < w.count() {
+                    w.play_index(row)
+                    lastIdx = -1                   // 让下一拍必然刷一次状态栏 ⇒ 点了立刻有反馈 ✓
+                }
+            }
+            SDL3.markFrameRedraw()
+            return
+        }
+        if id == "copy" {
+            if rowName != "" {
+                SDL3.setClipboardText(rowName)
+                hostLbl?.set_text("已复制：" + rowName)
+            }
+            SDL3.markFrameRedraw()
+            return
+        }
+        // ★ 「清空列表」（2026-10-09）：只清**播放列表**，不动任何文件 —— 本文件就能做 ✓
+        //   ⚠ 连 `list` 一起清掉：不然 `has_queue()` 会变假 ⇒ 立刻退回"扫目录"口径 ⇒ 列表马上又被填满 ✗
+        if id == "clearall" {
+            clear_playlist()
+            hostLbl?.set_text("播放列表已清空（文件没动；想重新载入下载目录就点「重扫」）")
+            return
+        }
+        // 其余（定位 / 删除这一首 / 删除全部 / 打开目录）要动文件系统、要弹系统框 ⇒ 交给宿主 ✓
+        //（同 wantLyricFetch 范式 ✓；"删除全部"不带 path —— 宿主自己去遍历播放队列 ✓）
+        ctxWantPath = rowPath
+        ctxWant = id
+        SDL3.markFrameRedraw()
+    }
+
+    func toggle_pop() {
+        wantPop = not wantPop
+        if wantPop { wantLrc = false }
+        SDL3.markFrameRedraw()
+    }
+
+    // 点「词」图标：同理（与播放列表互斥 ✓）
+    func toggle_lrc() {
+        wantLrc = not wantLrc
+        if wantLrc {
+            wantPop = false
+            lastLrcTrack = "\x01"        // 置脏 ⇒ 下一拍 tick_lrc 必然重置滚动 ✓
+            lastLrcLine = -999
+            lrcWheel = 0.0
+            lrcSmooth = 0.0
+            lrcFade = 0.0
+        }
+        SDL3.markFrameRedraw()
+    }
+
+    func close_pop() {
+        wantPop = false
+        wantLrc = false                  // ESC / 点外面 ⇒ 两个都收（反正只开着一个 ✓）
+        SDL3.markFrameRedraw()
+    }
+
+    // 把意图落地（由 tick 调 ✓）：挂上/摘掉浮层（歌单 / 歌词 二选一 ✓）
+    //   ⚠ 收起时必须真的 `remove`：容器遍历子控件**不看 `visible`** ✗
+    //     留个看不见的浮层会把那一带的点击全吃掉 ✗✗
+    //   ⚠ 两个浮层共用**一块**登记员（capSink ✓）与**一处**盒高 ⇒ 一起在这里维护 ✗
+    func apply_pop() {
+        if wantPop != popOpen {
+            popOpen = wantPop
+            if popOpen {
+                if p is Player => q { lb.set_items(list_items(q)) }   // 每次展开都刷新曲目 ✓
+                // 浮层：右贴 10、**底边**贴到播放条上方（`AnchorBox` 的 bottom 锚定 ✓）；摆上去就是层级 ✓
+                //   ⚠ 先挂**登记员**再挂列表：AnchorBox 按插入顺序渲染 ⇒ 登记员在下面（透明的，不遮字 ✓）
+                box.add(capSink, {right: 10, bottom: pbdef.BAR_TOTAL + pbdef.LIST_GAP, w: pbdef.LIST_W, h: pbdef.LIST_H})
+                box.add(lb, {right: 10, bottom: pbdef.BAR_TOTAL + pbdef.LIST_GAP, w: pbdef.LIST_W, h: pbdef.LIST_H})
+                // 挂上后把高亮同步到"正在播的那首"（纯显示 ✓）
+                if p is Player => q { if q.count() > 0 { lb.set_selected(q.index) } }
+            } else {
+                box.remove(lb)
+                box.remove(capSink)      // 摘掉登记员 ⇒ 下一帧渲染前框架清空捕获区 ⇒ 不再挡事件 ✓
+            }
+        }
+        if wantLrc != lrcOpen {
+            lrcOpen = wantLrc
+            if lrcOpen {
+                box.add(capSink, {right: 10, bottom: pbdef.BAR_TOTAL + pbdef.LIST_GAP, w: pbdef.LRC_W, h: pbdef.LRC_H})
+                box.add(lrcView, {right: 10, bottom: pbdef.BAR_TOTAL + pbdef.LIST_GAP, w: pbdef.LRC_W, h: pbdef.LRC_H})
+            } else {
+                box.remove(lrcView)
+                box.remove(capSink)
+                // ★ 2026-12-29：浮层收起时复位底部进度条拖动状态（避免下次打开残留预览气泡）
+                lrcSeeking = false
+                lrcSeekHover = false
+                lrcSeekClickGuard = false
+            }
+        }
+        // 外层盒子也要跟着长高：容器按 92 排版的话，浮层放不下会被压掉 ✗
+        //   （布局每帧 relayout ✓ ⇒ 改完高度下一帧就生效、表格自动让位 ✓）
+        //   ⚠ 只在**高度真的变了**时才 set/刷帧 ✗ —— 否则浮层开着就每拍白刷一次 ✓（本文件一贯纪律 ✓）
+        float h = 92.0
+        if popOpen { h = 92.0 + pbdef.LIST_H + 4.0 }
+        eif lrcOpen { h = 92.0 + pbdef.LRC_H + 4.0 }
+        if h != lastBoxH {
+            lastBoxH = h
+            box.set_size(0.0, h)
+            SDL3.markFrameRedraw()
+        }
+    }
+
+    // ★ 2026-10-09：`preview` 转发随"试听（拉前一段）"一起退役 ——
+    //   现在右键/双击走 `set_queue`（从那一行起播整表），没下过的由宿主起单任务下载做边下边播 ✓
+
+    // 当前播放条上"是哪一首"的标签（曲名去扩展名 ✓）
+    //   宿主判"能不能给这首下歌词"要用：搜索结果的行能对上 ⇒ 才拿得到歌曲 ID ✓
+    func cur_tag(): string {
+        if p is Player => q {
+            return pl.strip_ext(dirs.basename(q.current_name()))
+        }
+        return ""
+    }
+
+    // ★ v17：宿主后台自动搜歌词时同步状态（""=默认 / "searching"=搜索中 / "none"=未找到）
+    func set_lrc_auto_state(string s) {
+        if lrcAutoState != s {
+            lrcAutoState = s
+            SDL3.markFrameRedraw()
+        }
+    }
+
+    // 当前曲目下标（-1 = 列表空 ✓）—— 宿主显示/自检都可读 ✓
+    func cur_index(): int {
+        if p is Player => q { return q.index }
+        return -1
+    }
+
+    // 是否处于"在播"状态（自检/宿主可读 ✓）
+    func set_queue(Array[string] names, Array[string] locals, Array[string] tags, string outdir, int startIdx): bool {
+        if p is Player => q {
+            q.set_queue(names, locals, tags, outdir)
+            bool ok = q.play_index(startIdx)
+            lastIdx = -1
+            if popOpen { lb.set_items(list_items(q)); lb.clear_selection() }
+            SDL3.markFrameRedraw()
+            return ok
+        }
+        return false
+    }
+
+    // 清空播放列表（**不动文件** ✓）：停播 + 清队列/扫目录那份 + 清歌单显示
+    //   ★ 2026-10-20：从「清空列表」右键里抽出来 —— 宿主「删除全部本地文件…」删完也要调它 ✓
+    func clear_playlist() {
+        if p is Player => q2 {
+            q2.close()                         // ★ 停播 + **销毁 Sound**（释放文件句柄 ⇒ 删歌才删得掉 ✓）
+            q2.set_queue([], [], [], dir)      // 清队列 + 边下边播状态（stop_all 幂等 ✓）
+            q2.list = []                       // 清掉"扫目录"那一份 ⇒ 空列表就真是空的 ✓
+        }
+        lastIdx = -1
+        if p is Player => q3 {
+            lb.set_items(list_items(q3))
+            lb.clear_selection()
+        }
+        SDL3.markFrameRedraw()
+    }
+
+    // 本地已有路径整批刷新（下完一首后由宿主调 ✓ 队列顺序不动 ✓）
+    func set_locals(Array[string] locals) {
+        if p is Player => q {
+            q.set_locals(locals)
+            SDL3.markFrameRedraw()
+        }
+    }
+
+    // 自检用：当前播放位置 / 总时长（秒；0 = 没有 ✓）
+    //   为什么要这两个小口子：进度条画的就是 `q.ratio()` = 位置 ÷ 时长（见 seekBar.on_draw ✓）——
+    //   "进度条不动"的现场只能从这两个数看出来（画布本身没法断言 ✓）
+    func queue_local(int i): string {
+        if p is Player => q { return q.local_file_at(i) }
+        return ""
+    }
+
+    func queue_count(): int {
+        if p is Player => q { return q.count() }
+        return 0
+    }
+
+}

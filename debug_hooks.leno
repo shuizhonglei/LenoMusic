@@ -1,0 +1,55 @@
+// debug_hooks.leno — 调试自检钩子状态（★ v30：从 musicdl_gui.leno 拆出）
+//
+// 仅在 dbg.ENABLE_DEBUG_HOOKS = true 的测试构建中由主程序帧循环读写；
+// 发布构建（ENABLE_DEBUG_HOOKS = false）由常量折叠剪掉调试分支，本模块不再被调用逻辑触达。
+
+export struct DebugHooks {
+    string shot = ""
+    int shotAt = 2
+    int autoFrames = 0
+    int frames = 0
+    int exitTicks = 0
+    int clickStep = 0
+    int clickRow3 = -1
+    int seekStep = 0
+    string seekOffText = ""
+    float seekOffFx = -1.0
+    float seekOffCy = -1.0
+    int lrcTick = 0
+    int favPlayWait = 0
+    int hoverTick = 0
+    string autoSearch = ""
+    int autoSearchTick = 0
+    int ctxStep = 0
+    int ctxTarget = 2
+    int plCtxStep = 0
+    int dblStep = 0
+    int dblTarget = 1
+    int dblWait = 0
+    string autoDl = ""
+    int dlStep = 0
+    int dlWait = 0
+    bool dlOpenCheck = false
+    int dlOpenTick = 3
+    bool dlOpenStay = false
+    bool dlOpenHist = false
+    bool dlOpenFiles = false
+    int aboutTick = 0
+    int settingsTick = 0
+    int favTick = 0
+    int msgBoxTick = 0
+    int playStep = 0
+    int playTick = 0
+    int playMode = 1
+    string playFileA = ""
+    string playFileB = ""
+    float playLocalPos = 0.0
+    float playLocalDur = 0.0
+    Array[string] playNames = ["A - 自检", "B - 自检"]
+}
+
+DebugHooks gDbg = new DebugHooks()
+
+export func state(): DebugHooks {
+    return gDbg
+}

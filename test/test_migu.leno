@@ -1,0 +1,120 @@
+// test_migu.leno — 咪咕音源的**离线回归**（纯逻辑、不联网 ✓）
+//   钉住：复合 id 拼/拆、搜索响应解析（真实样本）、listen 解析（免费=完整链 / 会员试听=空 / 需登录=空）、URL 配方
+// 样本：2026-12-25 实测响应（截短，字段原样）
+// 跑：leno.exe test\test_migu.leno
+import strings
+import "../migu_core.leno" as migu
+import "../songrow.leno" as srow
+
+int passed = 0
+int failed = 0
+
+func check(string name, bool ok) {
+    if ok {
+        passed = passed + 1
+        print("  PASS  " + name)
+    } else {
+        failed = failed + 1
+        print("  FAIL  " + name)
+    }
+}
+
+func checkeq(string name, string got, string want) {
+    bool ok = got == want
+    check(name, ok)
+    if not ok {
+        print("       got  = " + got)
+        print("       want = " + want)
+    }
+}
+
+func checkn(string name, int got, int want) {
+    bool ok = got == want
+    check(name, ok)
+    if not ok {
+        print("       got  = " + _str(got))
+        print("       want = " + _str(want))
+    }
+}
+
+// 真实搜索响应（2 条：周杰伦《晴天》、张信哲《晴天》；字段原样，截掉无关数组）
+const SEARCH_SAMPLE = "{\"code\":\"000000\",\"info\":\"成功\",\"songResultData\":{\"totalCount\":\"301\",\"result\":[{\"id\":\"3790007\",\"resourceType\":\"2\",\"contentId\":\"600902000006889366\",\"copyrightId\":\"60054701923\",\"name\":\"晴天\",\"singers\":[{\"id\":\"112\",\"name\":\"周杰伦\"}],\"albums\":[{\"id\":\"8592\",\"name\":\"叶惠美\"}],\"rateFormats\":[{\"formatType\":\"PQ\",\"size\":\"4317311\"}]},{\"id\":\"1000894788\",\"resourceType\":\"2\",\"contentId\":\"600929000006956112\",\"copyrightId\":\"69089400024\",\"name\":\"晴天\",\"singers\":[{\"id\":\"291\",\"name\":\"张信哲\"}],\"albums\":[{\"id\":\"8529\",\"name\":\"做你的男人\"}]}]}}"
+
+// 真实 listen 响应（免费曲：有 data.url + song.duration）
+const LISTEN_FULL = "{\"code\":\"000000\",\"info\":\"操作成功\",\"data\":{\"url\":\"https://freetyst.nf.migu.cn/public/product11th/MP3_128_16_Stero/69089400024095116.mp3?Tim=1798189997107\",\"audioFormatType\":\"PQ\",\"lrcUrl\":\"https://d.musicapp.migu.cn/data/oss/resource/00/63/dw/4347d98398154d2f977767ec642b003f\",\"song\":{\"duration\":264}}}"
+// 真实 listen 响应（会员曲：没 url，auditionsLength=60 试听）
+const LISTEN_VIP = "{\"code\":\"000000\",\"info\":\"操作成功\",\"data\":{\"auditionsLength\":60,\"auditionsStartTime\":83,\"cannotCode\":\"440013\",\"song\":{\"duration\":270}}}"
+// 真实 listen 响应（未登录要高音质：440003 登录后免费试听，没 url）
+const LISTEN_LOGIN = "{\"code\":\"000000\",\"info\":\"操作成功\",\"data\":{\"dialogInfo\":{\"text\":\"登录后免费试听\"},\"cannotCode\":\"440003\"}}"
+// 试听片段但带 url（防御性样本：有 url 也不能要）
+const LISTEN_AUDITION_URL = "{\"code\":\"000000\",\"data\":{\"url\":\"https://x.invalid/a.mp3\",\"auditionsLength\":30,\"song\":{\"duration\":200}}}"
+
+main() {
+    print("=== 咪咕（离线）===")
+
+    // ① 复合 id：拼/拆 + 圆规
+    string sid = migu.makesid("600902000006889366", "60054701923")
+    checkeq("makesid", sid, "600902000006889366#60054701923")
+    Array[string] p = migu.parsesongid(sid)
+    checkn("parseid 段数", p.len(), 2)
+    checkeq("parseid contentId", p[0], "600902000006889366")
+    checkeq("parseid copyrightId", p[1], "60054701923")
+    checkeq("parseid 空串 contentId", migu.parsesongid("")[0], "")
+    checkeq("parseid 空串 copyrightId", migu.parsesongid("")[1], "")
+    checkeq("parseid 无分隔", migu.parsesongid("abc")[0], "abc")
+    checkeq("parseid 无分隔 copyrightId 空", migu.parsesongid("abc")[1], "")
+
+    // ② URL 配方
+    string su = migu.searchurl("晴天", 20)
+    check("searchurl 起点", su.starts_with("https://c.musicapp.migu.cn/MIGUM2.0/v1.0/content/search_all.do?"))
+    check("searchurl 带 searchSwitch", strings.find(su, "searchSwitch=") >= 0)
+    check("searchurl pageSize=20", strings.find(su, "pageSize=20") >= 0)
+    string lu = migu.listenurl(sid)
+    check("listenurl 起点", lu.starts_with("https://app.u.nf.migu.cn/pc/strategy/pc/listen/v2.0?"))
+    check("listenurl contentId", strings.find(lu, "contentId=600902000006889366") >= 0)
+    check("listenurl copyrightId", strings.find(lu, "copyrightId=60054701923") >= 0)
+    check("listenurl toneFlag=PQ", strings.find(lu, "toneFlag=PQ") >= 0)
+    checkeq("listenurl 空 id ⇒ 空串", migu.listenurl(""), "")
+    check("headers 带 channel", strings.find(migu.headers()[2], "0140210") >= 0)
+
+    // ③ 搜索解析
+    // ★ v29：parsesearch 返回 Array[srow.SongRow]
+    Array[srow.SongRow] rows = migu.parsesearch(SEARCH_SAMPLE, 20)
+    checkn("搜索 2 条", rows.len(), 2)
+    checkeq("第 1 条 id 是复合串", rows[0].id, sid)
+    checkeq("第 1 条 歌名", rows[0].name, "晴天")
+    checkeq("第 1 条 歌手", rows[0].artist, "周杰伦")
+    checkeq("第 1 条 专辑", rows[0].album, "叶惠美")
+    checkeq("第 1 条 音源", rows[0].src, "migu")
+    checkeq("第 1 条 直链留空（时效）", rows[0].url, "")
+    checkeq("第 2 条 歌手", rows[1].artist, "张信哲")
+    checkn("limit=1 截断", migu.parsesearch(SEARCH_SAMPLE, 1).len(), 1)
+    checkn("坏响应 ⇒ 0", migu.parsesearch("{ 不是 json", 20).len(), 0)
+    checkn("code 失败 ⇒ 0", migu.parsesearch("{\"code\":\"999\"}", 20).len(), 0)
+
+    // ④ listen 解析：只要完整链；试听/会员/需登录一律空
+    Array[string] full = migu.parselisten(LISTEN_FULL)
+    check("免费曲 拿到 url", full[0].starts_with("https://freetyst.nf.migu.cn/"))
+    checkeq("免费曲 时长", full[1], "264")
+    checkeq("免费曲 格式", full[2], "PQ")
+    check("免费曲 歌词地址", full[3].starts_with("https://d.musicapp.migu.cn/"))
+    checkeq("会员曲（试听 60s）⇒ 空", migu.parselisten(LISTEN_VIP)[0], "")
+    checkeq("需登录高音质 ⇒ 空", migu.parselisten(LISTEN_LOGIN)[0], "")
+    checkeq("带 url 但 auditionsLength>0 ⇒ 空（不要试听）", migu.parselisten(LISTEN_AUDITION_URL)[0], "")
+    checkeq("listen 坏响应 ⇒ 空", migu.parselisten("oops")[0], "")
+    checkeq("listen code 失败 ⇒ 空", migu.parselisten("{\"code\":\"870001\"}")[0], "")
+
+    // ⑤ 直链后缀 → 扩展名
+    checkeq("ext mp3 带 query", migu.extfromurl("https://a/b/MP3_128_16_Stero/x.mp3?Tim=1"), "mp3")
+    checkeq("ext flac", migu.extfromurl("https://a/b/x.flac"), "flac")
+    checkeq("ext 未知", migu.extfromurl("https://a/b/x"), "")
+
+    if failed == 0 {
+        print("通过 " + _str(passed) + " / 失败 0")
+        print("test_migu passed")
+    } else {
+        print("通过 " + _str(passed) + " / 失败 " + _str(failed))
+        print("test_migu FAILED")
+        _exit(1)
+    }
+}

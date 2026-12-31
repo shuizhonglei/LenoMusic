@@ -1,0 +1,141 @@
+// test_snapshots.leno — 真实接口响应离线金标（★ v30 建议 3）
+//
+// 快照来源：tools/capture_snapshots.ps1 联网抓取的**原始响应字节**，保存在 test/fixtures/。
+// 抓取时间/查询词/关键 ID 见 test/fixtures/manifest.json（2026-12-28，查询词「晴天」）。
+// 本测试全程**不联网、不开窗**：只读快照 → 调各模块纯解析函数 → 断言关键字段。
+// 接口改版或需要刷新快照时：pwsh -NoProfile -File tools/capture_snapshots.ps1，再按实际响应更新本文件期望值。
+//
+// 跑（仓库根目录）：leno.exe test\test_snapshots.leno
+import files
+import strings
+import "../songrow.leno" as srow
+import "../migu_core.leno" as migu
+import "../mv_core.leno" as mvc
+import "../fs_bg.leno" as fbg
+
+int passed = 0
+int failed = 0
+
+func check(string name, bool ok) {
+    if ok {
+        passed = passed + 1
+        print("  PASS  " + name)
+    } else {
+        failed = failed + 1
+        print("  FAIL  " + name)
+    }
+}
+
+func checkeq(string name, string got, string want) {
+    bool ok = got == want
+    check(name, ok)
+    if not ok {
+        print("       got  = " + got + " / want = " + want)
+    }
+}
+
+func read_fixture(string name): string {
+    return files.read("test/fixtures/" + name)
+}
+
+main() {
+    // ==================== ① 咪咕：搜索 + listen ====================
+    string miguSearchBody = read_fixture("migu_search.json")
+    Array[srow.SongRow] ms = migu.parsesearch(miguSearchBody, 5)
+    check("snap migu 搜索 limit=5 -> 5 行", ms.len() == 5)
+    if ms.len() >= 2 {
+        checkeq("snap migu 首行 复合id", ms[0].id, "600902000006889366#60054701923")
+        checkeq("snap migu 首行 歌名", ms[0].name, "晴天")
+        checkeq("snap migu 首行 歌手", ms[0].artist, "周杰伦")
+        checkeq("snap migu 首行 专辑", ms[0].album, "叶惠美")
+        checkeq("snap migu 首行 音源", ms[0].src, "migu")
+        checkeq("snap migu 首行 直链不入行", ms[0].url, "")
+        checkeq("snap migu 次行 歌名", ms[1].name, "晴天 (Live)")
+        checkeq("snap migu 次行 复合id", ms[1].id, "600913000007163534#60054704101")
+    }
+    check("snap migu limit=2 -> 2 行", migu.parsesearch(miguSearchBody, 2).len() == 2)
+
+    Array[string] ml = migu.parselisten(read_fixture("migu_listen.json"))
+    check("snap migu listen 拿到完整直链", ml[0].starts_with("http") and strings.has(ml[0], "freetyst.nf.migu.cn"))
+    checkeq("snap migu listen 时长(秒)", ml[1], "249")
+    checkeq("snap migu listen 格式", ml[2], "PQ")
+    check("snap migu listen 歌词直链", ml[3].starts_with("http") and strings.has(ml[3], "musicapp.migu.cn"))
+
+    // ==================== ② 网易云 MV：搜索 + 详情 ====================
+    Array[mvc.MvHit] ne = mvc.parse_netease_search(read_fixture("mv_netease_search.json"), 5)
+    check("snap netease MV 搜索 -> 5 行", ne.len() == 5)
+    if ne.len() > 0 {
+        checkeq("snap netease MV 首行 id", ne[0].id, "14514682")
+        checkeq("snap netease MV 首行 歌名", ne[0].name, "晴天")
+        checkeq("snap netease MV 首行 歌手", ne[0].artist, "高伟")
+    }
+    string neDetail = read_fixture("mv_netease_detail.json")
+    string neUrl = _str(mvc.parse_netease_url(neDetail))
+    check("snap netease MV 详情给出 mp4 直链", neUrl.starts_with("http") and strings.has(neUrl, "vodkgeyttp8.vod.126.net") and strings.has(neUrl, ".mp4?"))
+    check("snap netease MV 最高画质=1080", _int(mvc.parse_netease_quality(neDetail)) == 1080)
+
+    // ==================== ③ 酷狗 MV：搜索 + 详情 ====================
+    Array[mvc.MvHit] kg = mvc.parse_kugou_search(read_fixture("mv_kugou_search.json"), 5)
+    check("snap kugou MV 搜索 -> 5 行", kg.len() == 5)
+    if kg.len() > 0 {
+        checkeq("snap kugou MV 首行 hash", kg[0].id, "3b1f32c55f9774501794213c09168a18")
+        checkeq("snap kugou MV 首行 歌名", kg[0].name, "晴天")
+        checkeq("snap kugou MV 首行 歌手", kg[0].artist, "周杰伦")
+    }
+    string kgDetail = read_fixture("mv_kugou_detail.json")
+    string kgUrl = _str(mvc.parse_kugou_url(kgDetail))
+    check("snap kugou MV 详情给出 mkvt 直链", kgUrl.starts_with("http") and strings.has(kgUrl, ".mkv"))
+    check("snap kugou MV 最高画质=540", _int(mvc.parse_kugou_quality(kgDetail)) == 540)
+
+    // ==================== ④ 哔哩哔哩：搜索 + view + playurl ====================
+    Array[mvc.BiliRow] bl = mvc.parse_bili_search(read_fixture("mv_bili_search.json"), 5)
+    check("snap bili 搜索 -> 5 行", bl.len() == 5)
+    if bl.len() > 0 {
+        checkeq("snap bili 首行 bvid", bl[0].bvid, "BV1BZbSzZEGT")
+        check("snap bili 首行 title 已去 <em> 标签", strings.has(bl[0].title, "晴天") and not strings.has(bl[0].title, "<em"))
+        checkeq("snap bili 首行 UP 主", bl[0].author, "VV音乐局")
+        checkeq("snap bili 首行 时长原文", bl[0].duration, "4:30")
+        check("snap bili 时长换算 4:30 = 270s", mvc.parse_bili_duration(bl[0].duration) == 270)
+    }
+    checkeq("snap bili view cid", _str(mvc.parse_bili_cid(read_fixture("mv_bili_view.json"))), "31268997329")
+    string biliPlay = read_fixture("mv_bili_playurl.json")
+    string biliUrl = _str(mvc.parse_bili_url(biliPlay))
+    check("snap bili playurl 给出 https 直链", biliUrl.starts_with("https://") and strings.has(biliUrl, ".mp4?"))
+    check("snap bili playurl 画质=720", _int(mvc.parse_bili_quality(biliPlay)) == 720)
+
+    // ==================== ⑤ 头条视频：搜索 + 详情 token + playinfo ====================
+    Array[mvc.ToutiaoRow] tt = mvc.parse_toutiao_search(read_fixture("mv_toutiao_search.html"), 5)
+    check("snap toutiao 搜索解析到 >=2 行", tt.len() >= 2)
+    if tt.len() > 0 {
+        checkeq("snap toutiao 首行 gid", tt[0].gid, "7723220083761332746")
+        check("snap toutiao 首行 标题含「晴天」", strings.has(tt[0].title, "晴天"))
+        checkeq("snap toutiao 首行 媒体名", tt[0].media, "倩倩Nova")
+        check("snap toutiao 首行 有时长与 vid", _int(tt[0].duration) > 0 and tt[0].vid != "")
+    }
+    string ttTok = _str(mvc.parse_toutiao_detail_token(read_fixture("mv_toutiao_detail.json")))
+    check("snap toutiao 详情解出 GetPlayInfoToken", ttTok != "" and strings.has(ttTok, "Action=GetPlayInfo"))
+    mvc.ToutiaoPlay tp = mvc.parse_toutiao_play(read_fixture("mv_toutiao_play.json"))
+    check("snap toutiao playinfo 选出 720P 直链", tp.quality == 720 and tp.qlabel == "720P" and tp.url.starts_with("https://") and strings.has(tp.url, "toutiaovod.com"))
+
+    // ==================== ⑥ 全屏背景：歌手图 / 专辑封面 / 必应图片 ====================
+    string artist = _str(fbg.parse_ne_artist(read_fixture("fsbg_ne_artist.json"), "周杰伦"))
+    // CDN 主机 p1/p2 会轮换，只锁域名与图片路径（路径含稳定 picId）
+    check("snap fsbg 歌手图精确命中", artist.starts_with("https://") and strings.has(artist, "music.126.net") and strings.has(artist, "NWv6PtSBkyWZzqbJVzBr7g==/109951169164936450.jpg"))
+    string cover = _str(fbg.parse_ne_cover(read_fixture("fsbg_ne_cover.json"), "晴天", "Jay"))
+    check("snap fsbg 专辑封面（匹配歌名+歌手）", cover.starts_with("http") and strings.has(cover, "music.126.net") and strings.has(cover, "gRjIWVVpJu_ogi5hsqotXw==/109951172952456016.jpg"))
+    Array[string] imgs = fbg.parse_bing_images(read_fixture("fsbg_bing.html"), 5)
+    check("snap fsbg 必应图片取 5 张", imgs.len() == 5)
+    if imgs.len() > 0 {
+        check("snap fsbg 必应图片均为 http(s) 直链", imgs[0].starts_with("https://") or imgs[0].starts_with("http://"))
+        bool uniq = true
+        int i = 1
+        while i < imgs.len() {
+            if imgs[i] == imgs[i - 1] { uniq = false }
+            i = i + 1
+        }
+        check("snap fsbg 必应图片去重", uniq)
+    }
+
+    print("\n==== " + _str(passed) + " passed, " + _str(failed) + " failed ====")
+    if failed > 0 { _exit(1) }
+}

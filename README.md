@@ -6,7 +6,7 @@
 
 ## 功能
 
-- **多音源搜索**：酷我 / 网易云 / 酷狗 / QQ / 音乐库一起搜；可按歌名、歌手、专辑筛选
+- **多音源搜索**：酷我 / 网易云 / 酷狗 / QQ / 音乐库 / 咪咕一起搜；可按歌名、歌手、专辑筛选
 - **下载**：Range 分片 + 断点续传 + 暂停 / 继续 / 取消 + 多首并行；可只下歌词
 - **播放**：内置播放条与歌词浮层（逐字 / 译文 / 纯文本都能放）；双击任意一行 = 从这一行起播，没下过的**边下边播**
 - **下载管理**：下载窗口分「任务 / 历史 / 已下载」三页，右键可定位文件、复制文件名、删除、整理歌词
@@ -46,22 +46,6 @@ leno.exe -p --onefile musicdl_gui.leno
 ```
 
 产物在 `dist/`：Windows 是一个 `.exe`，Linux 是单文件（另附桌面图标与入口）。
-
-### Linux 桌面集成
-
-Linux 上图标不内嵌在可执行文件里（ELF 没有"内嵌图标"的概念），桌面环境靠**窗口应用身份**（app_id / WM_CLASS）匹配 `.desktop` 文件来显示图标。本应用已把身份与文件名解耦：代码里 `SDL3.setAppId("LenoMusic")`（`musicdl_gui.leno` 的 `main()`），`resource.toml` 的 `[pack] app_id = "LenoMusic"` 让打包器产出同名的 `LenoMusic.desktop` + `LenoMusic.png`。
-
-打包后按提示安装（把 `dist/` 换成你的实际路径）：
-
-```bash
-cp dist/LenoMusic.png      ~/.local/share/icons/hicolor/48x48/apps/
-cp dist/LenoMusic.desktop  ~/.local/share/applications/
-update-desktop-database ~/.local/share/applications/ 2>/dev/null || true
-```
-
-之后从应用菜单/dock 启动即可看到图标；直接运行二进制（哪怕改了名）身份也来自代码，图标不会丢。验证：`WAYLAND_DEBUG=1 ./dist/LenoMusic` 后在日志里找 `xdg_toplevel.set_app_id("LenoMusic")`。
-
-> 注：`[pack] app_id` 与 `setAppId()` 两处必须写同一个值（打包器看不到应用代码，一致性由开发者保证）。
 
 ## 支持作者
 

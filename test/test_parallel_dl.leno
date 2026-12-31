@@ -31,6 +31,7 @@ import times
 import "WebNet" as net
 import "../dl_engine.leno" as eng
 import "../dl_settings.leno" as cfg
+import "../songrow.leno" as srow
 
 // ==================== 断言（与 LenoWeb 的 _testkit 同形：够用就好 ✓）====================
 int PASSED = 0
@@ -283,16 +284,17 @@ main() {
     // ---------- ②.5 搜索结果的并行切片（阶段 B 用；**必须轮转**且不重不漏）----------
     //   与下载分片同属"并行机制"的风险面：丢一首 = 结果里少一首歌 ✗；重一首 = 表格与
     //   songs 下标错位（下载会下错那一首 ✗✗）。切法见 dl_engine.slice_rows 的注释 ✓
-    Array[Array[string]] srows = []
+    Array[srow.SongRow] srows = []
     int si = 0
     while si < 11 {
-        Array[string] srow = ["s" + _str(si), "歌" + _str(si), "手", "辑", "1:00", "flac", "1 MB", "1", "kuwo"]
-        srows.add(srow)
+        srow.SongRow one = new srow.SongRow(id = "s" + _str(si), name = "歌" + _str(si), artist = "手",
+            album = "辑", duration = "60", ext = "flac", sizetext = "1 MB", bytes = 1, src = "kuwo")
+        srows.add(one)
         si = si + 1
     }
     int slicebad = 0
     for 1:5 to sk {
-        Array[Array[Array[string]]] parts = eng.slice_rows(srows, sk)
+        Array[Array[srow.SongRow]] parts = eng.slice_rows(srows, sk)
         int minn = 11
         int maxn = 0
         int tot = 0
@@ -307,14 +309,14 @@ main() {
         //   （有人把它改回"连续切"就会红 —— 连续切会让某条线程独占某个音源的全部行 ✗）
         int sj = 0
         while sj < parts.len() and sj < 11 {
-            if parts[sj][0][0] != "s" + _str(sj) { slicebad = slicebad + 1 }
+            if parts[sj][0].id != "s" + _str(sj) { slicebad = slicebad + 1 }
             sj = sj + 1
         }
     }
     eq("切片：k=1..5 不重不漏 + 份间差 ≤ 1 + 确为轮转切法", slicebad, 0)
     eq("切片：k=0 -> 钳到 1 份", eng.slice_rows(srows, 0).len(), 1)
     eq("切片：k 超过行数 -> 每行一份", eng.slice_rows(srows, 20).len(), 11)
-    Array[Array[string]] norows = []
+    Array[srow.SongRow] norows = []
     eq("切片：空表 -> 0 份（不崩）", eng.slice_rows(norows, 4).len(), 0)
 
     // ---------- ③ 真并行：4 首同时下（**4 个独立服务端**，每个延迟 200ms）----------

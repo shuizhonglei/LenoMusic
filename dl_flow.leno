@@ -23,18 +23,24 @@
 //   · play_table(rows, row) —— 整表交给播放器：已下载的直接播、没下的边下边播 ✓
 //   · tick_playback() / tick_download() —— 宿主 120ms 一拍**各调一次**（次序别换：
 //     流回信在前、窗口起线程 + 窗口 tick 在后 —— 与拆分前 onTick 的次序一致 ✓）
-//   · is_downloading() / sync_locals() / play_rows() / dl_ref() —— 宿主的只读口 ✓
-//     （自检钩子 DDL / DDLOPEN 经 dl_ref() 摸窗口；"歌词面板点立即下载"经 play_rows() 找当前这首 ✓）
+//   · is_downloading() / sync_locals() / dl_ref() —— 宿主的只读口 ✓
+//     （自检钩子 DDL / DDLOPEN 经 dl_ref() 摸窗口 ✓）
 
 import "SDL3" as SDL3
 import dirs
 import files
+import strings
 import threads
 import "./dl_engine.leno" as eng
 import "./songrow.leno" as srow     // ★ 2026-11-09 P1：下载任务用 srow.SongRow
 import "./dl_window.leno" as dlw
 import "./player_bar.leno" as pb
+import "./pb_core.leno" as pbcore          // ★ 2026-12-28：#23 拆分（控件/事件/播放流）
+import "./pb_playlist.leno" as pbplaylist  // ★ 2026-12-28：#23 拆分（歌单浮层）
+import "./pb_fs_render.leno" as pbfsrender // ★ 2026-12-28：#23 拆分（全屏/歌词渲染）
+import "./pb_fullscreen.leno" as pbfs      // ★ 2026-12-28：#23 拆分（全屏事件/MV）
 import "./dl_settings.leno" as dlset
+import "./common_util.leno" as util   // ★ 2026-12-28：歌词时间轴判定单一实现
 
 // ⚠ `Thread` / `Channel` 是内建类型，**不**进 SDL3 的 use 列表 ✗（放进去报"期望类型名"✗）
 use SDL3.(Label, CheckBox)
@@ -69,7 +75,21 @@ export struct DlFlow {
     Channel? streamCmd = null
     string streamTag = ""
     bool streamRunning = false
-    Array[Array[string]] playRows = []   // 当前播放队列的**原始行**（起下载要用整行 ✓ 见 play_table）
+    // ★ 2026-12-28：被切歌 / 换队列替换掉的旧流线程（已发 cancel，等 tick_playback 里 join 回收）
+    Array[Thread] streamOrphans = []
+    Array[srow.SongRow] playRows = []   // ★ v29：当前播放队列（统一 SongRow，不再存 wire 行）
+    // ★ 2026-12-31：本地文件预热 —— 后台线程流式读文件进 OS 缓存，消除 miniaudio createSound
+    //   首次扫描文件的 1~7 秒磁盘读（第二次快是因为文件已在系统缓存）。只读文件、不碰 miniaudio，
+    //   无跨线程句柄问题；按队列顺序优先预热「即将切到的歌」。
+    Thread? warmThread = null
+    util.CancelToken? warmTok = null
+    Array[Thread] warmOrphans = []     // 被换队列替换掉的旧预热线程，等 tick_playback 回收
+
+    // ★ v17：播放时自动搜歌词 —— 后台单任务只抓 .lrc，不再弹"立即下载歌词"或开下载窗口
+    Channel? autoLrcCh = null
+    Thread? autoLrcThread = null
+    bool autoLrcBusy = false
+    string autoLrcTag = ""
 
     // ==================== 接线 ====================
     func set_outdir_provider(func():string f) { outdirOf = f }
@@ -90,9 +110,6 @@ export struct DlFlow {
         }
         return false
     }
-
-    // 当前播放队列的原始行（"歌词面板点立即下载歌词"按显示名在其中找 ✓ 判据同口径）
-    func play_rows(): Array[Array[string]] { return playRows }
 
     // 播放列表被宿主清空（如「删除全部本地文件…」删完）⇒ 这里那份原始行也别留着 ✓
     func clear_queue_rows() { playRows = [] }
@@ -143,13 +160,10 @@ export struct DlFlow {
         return true
     }
 
-    // 本轮要不要带歌词 / 封面 / 内嵌：歌词看工具栏勾选框（**现读** ⇒ 改了立刻生效 ✓），
-    //   封面与内嵌看设置里的开关（cfg 在保存设置时已刷新 ✓）
+    // 本轮要不要带歌词：看「同时下载歌词」的勾选态（**现读** ⇒ 改了立刻生效 ✓）
     pri func lyric_flags(): Array[string] {
         Array[string] flags = []
         if lyricBox.is_checked() { flags.add("lyric") }
-        if cfg.cover { flags.add("cover") }
-        if cfg.embed { flags.add("embed") }
         return flags
     }
 
@@ -204,18 +218,6 @@ export struct DlFlow {
         }
     }
 
-    // ★ 2026-12-26：托盘「打开下载窗口」—— 已开则置前，未开则开**空窗**。
-    //   ⚠ 与 start_download 不同口径：托盘入口**不能顺手把勾选的歌下起来** ✗（只是开窗 ✓）
-    func open_dl_window() {
-        if reuse_dl_if_open() { return }
-        if not ensure_dir() { return }
-        Array[srow.SongRow] empty = []
-        Array[string] noflags = []
-        dl = dlw.open_download(empty, noflags, outdir(), stateLbl, cfg.workers)
-        stateLbl.set_text("下载窗口已打开（还没有任务 —— 勾选歌曲后点「下载勾选」）")
-        SDL3.markFrameRedraw()
-    }
-
     // 只下歌词（右键菜单 / 已有音频时用）；空任务的提示由宿主先说 ✓
     func open_lyric_only(Array[srow.SongRow] jobs) {
         // ★ 2026-12-02：与 start_download 同一口径 —— 空闲的歌词窗口直接换批（不再显示上一批）
@@ -237,7 +239,7 @@ export struct DlFlow {
     //   宿主只负责"取哪张表的行"（它才知道当前页 ✓）；队列三件套在这儿组：
     //   显示名 / 本地路径（"" = 没下载 ⇒ 边下边播 ✓）/ 消毒基名（认领 .lrc ✓）
     //   · `resolve_locals` **只扫一次目录**（几十上百行逐行 listdir 会退化成 O(行×目录项) ✗）
-    func play_table(Array[Array[string]] rows, int row) {
+    func play_table(Array[srow.SongRow] rows, int row) {
         if row < 0 or row >= rows.len() { return }
         if not ensure_dir() { return }
         Array[string] names = []
@@ -249,6 +251,8 @@ export struct DlFlow {
         // 手动目录优先，其次试听缓存（两处分开 ✓ 见 stream_dir）
         Array[string] locals = eng.resolve_locals2(rows, outdir(), stream_dir())
         playRows = rows                                  // 起"边下边播"要用整行 ✓（见 start_stream）
+        autoLrcTag = ""                                  // ★ v17：新播放队列 ⇒ 重新检查/自动搜歌词
+        start_warm(locals, row)                          // ★ 2026-12-31：后台预热本地文件（OS 缓存，切歌秒开）
         bool started = false
         if pbar is PlayerBar => b {
             started = b.set_queue(names, locals, tags, outdir(), row)
@@ -261,12 +265,34 @@ export struct DlFlow {
         SDL3.markFrameRedraw()
     }
 
+    // ★ 2026-12-31：启动本地文件预热（后台流式读进 OS 缓存，消除 createSound 首次 1~7 秒磁盘读）
+    //   startIdx 之后开始绕一圈 —— 优先预热即将切到的歌，当前播放的放最后（它正被 createSound，跳过无益）。
+    func start_warm(Array[string] locals, int startIdx) {
+        util.cancel_token(warmTok)                       // 换队列 ⇒ 取消上一轮预热
+        if warmThread is Thread => ot { warmOrphans.add(ot) }
+        warmThread = null
+        int n = locals.len()
+        if n == 0 { return }
+        Array[string] paths = []
+        int i = 1
+        while i <= n {
+            int k = (startIdx + i) % n
+            if k < 0 { k = k + n }                       // 防负下标（startIdx 恒 >=0，保险）
+            string lp = locals[k]
+            if lp != "" and files.exists(lp) { paths.add(lp) }
+            i = i + 1
+        }
+        if paths.len() == 0 { return }
+        warmTok = util.new_cancel_token()
+        warmThread = threads.start(warm_worker, paths, warmTok)
+    }
+
     // 宿主起"边下边播"用的**单任务**下载（顺序下这一首 ⇒ 文件一路变大 ✓ 见 streamCh 注释）
     pri func start_stream(int i) {
         if not ensure_dir() { return }
         if not ensure_stream_dir() { return }       // 试听缓存目录（与手动下载分开 ✓）
         if i < 0 or i >= playRows.len() { return }
-        Array[string] one = playRows[i]
+        srow.SongRow one = playRows[i]
         string tag = eng.songlabel(one)
         // ★★ 2026-11-19 修（真 bug，不是 VM 缺陷）：worker 的形参是 `Array[srow.SongRow]`，
         //   而 `playRows` 存的是**wire 形态**（`Array[string]` 行）。原来这里直接把 `[one]`
@@ -274,11 +300,19 @@ export struct DlFlow {
         //   `job.name` 就抛「字段访问需要结构体对象」⇒ 子线程静默死掉、播放条停在 0:00、
         //   试听缓存 0 字节（桌面/安卓一致复现，与跨线程克隆无关）。
         //   转换点仍然只有一个（`songrow.from_row`），与 play_table 的普通下载同口径 ✓
-        Array[srow.SongRow] oneJob = [srow.from_row(one)]
+        Array[srow.SongRow] oneJob = [one]
         if pbar is PlayerBar => b {
             if b.queue_local(i) != "" { return }           // 本地已有 ⇒ 不必下（播放器自己会播 ✓）
         }
         if streamRunning and streamTag == tag { return }   // 同一首已在流 ⇒ 不重复起 ✗
+        // ★ 2026-12-28：切到另一首未下载的歌 ⇒ 旧的流线程还在写另一首歌。旧逻辑直接覆盖 streamCh /
+        //   streamCmd / streamThread：旧线程无人取消、无人 join，会继续下完整首，@ 文件永远留在试听缓存。
+        //   现在：先发 cancel，再把旧线程放进孤儿表由 tick 回收。
+        if streamRunning {
+            if streamCmd is Channel => oc { oc.try_send("cancel") }
+            if streamThread is Thread => ot { streamOrphans.add(ot) }
+            streamRunning = false
+        }
         // ⚠⚠ 同一首别让两个线程写**同一个路径**（并发写会把文件写坏 ✗✗）
         //   下载窗口里**正在下**这首 ⇒ 不起流，明确说清（它下完 sync_locals 之后这首就是"本地已有" ✓）
         //   ★★ 2026-10-16 修（用户实测："打开下载窗口、不管它，再去点播另一首 ⇒ 只有歌名、不出声"）：
@@ -313,8 +347,8 @@ export struct DlFlow {
         streamRunning = true
         streamCh = threads.channel(65536)
         streamCmd = threads.channel(64)
-        // ★ 2026-12-25：边下边播只带歌词 —— 封面/内嵌**不跟**到试听缓存里（试听文件是半成品/共享缓存）
-        Array[string] f = ["lyric"]                        // 边听边把歌词也带上（与试听同一口径 ✓）
+        Array[string] f = lyric_flags()
+        f.add("lyric")                                     // 边听边把歌词也带上（与试听同一口径 ✓）
         // dlWorker 是宿主传进来的函数值（入口脚本的函数 ✓）；本文件自己的函数现在也能作入口 ✓
         // ★ 2026-10-22：试听文件写 `<outdir>/试听缓存/`，别再混进手动下载目录 ✗
         streamThread = threads.start(dlWorker, oneJob, stream_dir(), streamCh, streamCmd, f, 0, 1)
@@ -371,6 +405,14 @@ export struct DlFlow {
                         if pbar is PlayerBar => b { b.fail_stream(_str(mv[4])) }
                         streamRunning = false
                         stateLbl.set_text("这首的下载没成功：" + _str(mv[4]))
+                    } else if kind == "fatal" {
+                        // ★ 2026-12-28：引擎发 fatal 后线程正常退出（没有 done / fail），旧逻辑不认这类消息，
+                        //   播放条会永远停在「边下边播中」。这里必须把播放器放出来。
+                        if pbar is PlayerBar => b { b.fail_stream(_str(mv[4])) }
+                        streamRunning = false
+                        stateLbl.set_text("边下边播失败：" + _str(mv[4]))
+                    } else if kind == "cancelled" {
+                        streamRunning = false
                     }
                 }
                 m = streamCh.try_receive()
@@ -378,14 +420,107 @@ export struct DlFlow {
         }
     }
 
+    // ==================== ★ v17：自动搜索并保存歌词 ====================
+    //   触发：播放到没有 .lrc/.lrcx 的歌曲 ⇒ 用当前播放队列里的原始行（带 source/id）
+    //   起一个 lyriconly 后台任务写 `<outdir>/<歌名 - 歌手>.lrc`，播放器 ensure_lrc 会自动补读 ✓
+    //   全程不开下载窗口、不弹提示；找不到歌词时只显示"暂无歌词" ✓
+    pri func nonempty_file(string p): bool {
+        if not files.exists(p) { return false }
+        try {
+            var st = dirs.stat(p)
+            return st.exists and st.size > 0
+        } catch e {
+            return false
+        }
+    }
+
+    // ★ v18：必须"带时间轴的 LRC"才算有歌词 —— 旧版遗留的纯文本 .lrc（无 [mm:ss]）不会自动滚，
+    //   视为缺失重新自动搜一份带时间轴的歌词覆盖它 ✓（判定收敛到 common_util.lrc_has_time）
+    pri func lyric_present(string base): bool {
+        string d = outdir()
+        string p1 = dirs.join(d, base + ".lrc")
+        string p2 = dirs.join(d, base + ".lrcx")
+        return (nonempty_file(p1) and util.lrc_has_time(p1)) or (nonempty_file(p2) and util.lrc_has_time(p2))
+    }
+
+    // 收尾：后台任务结束后清状态（通道与线程交给 GC；下一次换歌/新队列会重新触发）
+    pri func poll_auto_lrc() {
+        if not autoLrcBusy { return }
+        if autoLrcThread is Thread => t {
+            if t.state() == "running" { return }
+            autoLrcBusy = false
+            autoLrcThread = null
+            autoLrcCh = null
+            string finTag = autoLrcTag
+            if pbar is PlayerBar => b {
+                if b.cur_tag() == finTag { b.set_lrc_auto_state("none") }
+            }
+            SDL3.markFrameRedraw()
+        } else {
+            autoLrcBusy = false
+        }
+    }
+
+    // 检查当前这首：没歌词 ⇒ 自动搜；已有 / 已试过 ⇒ 跳过
+    pri func try_start_auto_lrc() {
+        if autoLrcBusy { return }
+        if pbar is PlayerBar => b {
+            string tag = b.cur_tag()
+            if tag == "" { return }
+            if tag == autoLrcTag { return }
+            // 在**当前播放队列**里按显示名找原始行（带 id/source 才能取歌词 ✓）
+            int hit = -1
+            int k = 0
+            while k < playRows.len() {
+                if eng.songlabel(playRows[k]) == tag {
+                    hit = k
+                    k = playRows.len()
+                }
+                k = k + 1
+            }
+            if hit < 0 {
+                autoLrcTag = tag
+                b.set_lrc_auto_state("none")
+                return
+            }
+            string base = eng.base_of(playRows[hit])
+            if lyric_present(base) {
+                autoLrcTag = tag
+                b.set_lrc_auto_state("")
+                return
+            }
+            if not ensure_dir() {
+                autoLrcTag = tag
+                b.set_lrc_auto_state("none")
+                return
+            }
+            autoLrcTag = tag
+            b.set_lrc_auto_state("searching")
+            Array[srow.SongRow] oneJob = [playRows[hit]]
+            Channel ch = threads.channel(65536)
+            Channel cmd = threads.channel(64)
+            autoLrcCh = ch
+            autoLrcBusy = true
+            Array[string] lf = ["lyriconly"]
+            autoLrcThread = threads.start(dlWorker, oneJob, outdir(), ch, cmd, lf, 0, 1)
+            print("[autolrc] 自动搜索歌词：" + tag + "\n")
+            SDL3.markFrameRedraw()
+        }
+    }
+
     // ==================== 宿主 120ms 一拍各调一次（次序：playback 在前 ✓）====================
     // ① 边下边播：先问播放器"要不要下当前这首"（取走后起线程 ✓），再排空那条下载通道 ✓
     func tick_playback() {
+        reap_stream_orphans()
+        reap_warm_orphans()      // ★ 2026-12-31：回收已退出的旧预热线程
         if pbar is PlayerBar => b {
             int si = b.take_stream_request()
             if si >= 0 { start_stream(si) }
         }
         poll_streams()
+        // ★ v17：自动歌词（后台跑，不占用下载窗口）
+        poll_auto_lrc()
+        try_start_auto_lrc()
         // ⚠ 次序：看门狗必须在**排空通道之后** —— 正常收尾时 "done" 消息也会把
         //   streamRunning 置 false；先跑看门狗会把"刚下完还没处理完消息"误判成异常退出 ✗
         stream_watchdog()
@@ -397,21 +532,58 @@ export struct DlFlow {
     //   ⇒ `error_msg` 只躺在 Thread 对象里没人看 ⇒ 界面一直停在"正在下载（边下边听）"、
     //   播放条 0:00、缓存 0 字节 —— 也就是用户说的"点了没反应"。
     //   `state()`/`error()` 是 Thread 自带的（TH11），这里每拍问一次，代价可忽略 ✓
+    // ★ 2026-12-28：线程正常结束但没发 done（如发的是 fatal 消息，或被中途打断）⇒ state 不是 error
+    //   也不是 running；旧逻辑只在 error 时通知播放器 ⇒ 同样卡在「边下边播中」。现在一律兜底通知。
     pri func stream_watchdog() {
         if not streamRunning { return }
         if streamThread is Thread => t {
             string st = t.state()
             if st == "running" { return }
+            string msg = ""
             if st == "error" {
-                string msg = t.error()
+                msg = t.error()
                 if msg == "" { msg = "下载线程异常退出（没有错误信息）" }
-                stateLbl.set_text("边下边播失败：" + msg)
-                if pbar is PlayerBar => b2 { b2.fail_stream(msg) }
-                SDL3.markFrameRedraw()
+            } else {
+                msg = "下载线程提前结束（没收到完成消息）"
             }
+            stateLbl.set_text("边下边播失败：" + msg)
+            if pbar is PlayerBar => b2 { b2.fail_stream(msg) }
+            SDL3.markFrameRedraw()
             streamRunning = false
             streamThread = null
         }
+    }
+
+    // ★ 2026-12-28：回收被切歌替换掉的旧流线程（只 join 已经停的；还在收尾的留到下一拍）
+    pri func reap_stream_orphans() {
+        if streamOrphans.len() == 0 { return }
+        Array[Thread] keep = []
+        for streamOrphans to t {
+            if t is Thread {
+                if t.state() == "running" {
+                    keep.add(t)
+                } else {
+                    try { t.join() } catch e { util.ignore(e, "orphan join") }
+                }
+            }
+        }
+        streamOrphans = keep
+    }
+
+    // ★ 2026-12-31：回收被换队列替换掉的旧预热线程（只 join 已停的，不阻塞 UI）
+    pri func reap_warm_orphans() {
+        if warmOrphans.len() == 0 { return }
+        Array[Thread] keep = []
+        for warmOrphans to t {
+            if t is Thread {
+                if t.state() == "running" {
+                    keep.add(t)
+                } else {
+                    try { t.join() } catch e { util.ignore(e, "warm orphan join") }
+                }
+            }
+        }
+        warmOrphans = keep
     }
 
     // 下载窗口的"开始"由本模块在定时器里真正起线程：窗口只置 `wantStart`，
@@ -459,6 +631,33 @@ export struct DlFlow {
         if dl is DlWindow => w {
             if w.open { w.tick() }
         }
+    }
+}
+
+// ★ 2026-12-31 本地文件预热 worker（后台线程入口）：顺序流式读文件，让数据进 Windows OS 文件缓存。
+//   作用：miniaudio 的 ma_dll_sound_create 首次打开文件会扫全文件算时长，慢在磁盘读（实测 1~7 秒）；
+//   预热后文件已在系统缓存，UI 线程 createSound 就是内存读 → 切歌秒开。
+//   安全：只调 files.open/read/close（纯文件 I/O，无 clib 跨线程句柄问题）；不碰 miniaudio。
+func warm_worker(Array[string] paths, util.CancelToken? tok): int {
+    for paths to p {
+        if util.is_cancelled(tok) { return 0 }
+        if p == "" { continue }
+        _warm_one(p, tok)
+    }
+    return 0
+}
+
+// 流式读单个文件（1MB 一块，读完丢弃；数据留在 OS 缓存，应用内存峰值仅 1MB）
+//   ⚠ 读到空串 = EOF ⇒ 返回。取消令牌让换队列时能尽快停。
+func _warm_one(string path, util.CancelToken? tok) {
+    var f = null
+    try { f = files.open(path, "rb") } catch e { return }
+    if f == null { return }
+    defer f.close()
+    while true {
+        if util.is_cancelled(tok) { return }
+        string buf = f.read(1048576)      // 1 MiB / 块
+        if buf == "" { return }           // EOF：最后一次读返回空串
     }
 }
 

@@ -1,0 +1,88 @@
+// test_mv_v21.leno — 抖音分享链接解析 + 头条视频搜索解析（离线回归，不联网 ✓）
+// 跑：leno.exe test\test_mv_v21.leno
+import "../mv_core.leno" as mv
+import strings
+
+int passed = 0
+int failed = 0
+
+func check(string name, bool ok) {
+    if ok {
+        passed = passed + 1
+        print("  PASS  " + name + "\n")
+    } else {
+        failed = failed + 1
+        print("  FAIL  " + name + "\n")
+    }
+}
+
+func checkeq(string name, string got, string want) {
+    bool ok = got == want
+    check(name, ok)
+    if not ok { print("       got  = " + got + " / want = " + want + "\n") }
+}
+
+const DY_HTML = "<html><script>window._ROUTER_DATA = {\"loaderData\":{\"video_(id)/page\":{\"videoInfoRes\":{\"item_list\":[{\"desc\":\"晴天\",\"author\":{\"nickname\":\"周杰伦\"},\"video\":{\"duration\":269000,\"play_addr\":{\"url_list\":[\"https://aweme.snssdk.com/aweme/v1/playwm/?video_id=abc&ratio=720p\"]}}}]}}}}</script></html>"
+const TT_HTML = "<script> window.T && (T.qf || T.flow).call(T,{ data: {\"group_id\":\"123456789\",\"video_duration\":269,\"media_name\":\"音乐UP\",\"display\":{\"summary\":{\"text\":\"周杰伦 - 晴天 官方MV\"}},\"vid\":\"v1\"}, offset:10 }); </script>"
+const TT_TOKEN_BODY = "{\"data\":{\"play_auth_token_v2\":\"eyJHZXRQbGF5SW5mb1Rva2VuIjoiQWN0aW9uPUdldFBsYXlJbmZvJnZpZGVvX2lkPXYxIn0=\"}}"
+const TT_PLAY = "{\"Result\":{\"Data\":{\"PlayInfoList\":[{\"Height\":720,\"Width\":1280,\"MainPlayUrl\":\"https://v/720.mp4\"},{\"Height\":1080,\"Width\":1920,\"MainPlayUrl\":\"https://v/1080.mp4\"}]}}}"
+
+main() {
+    // ① 抖音链接识别与 ID 提取
+    check("抖音链接 完整URL", mv.is_douyin_link("https://www.douyin.com/video/7411422848536841506"))
+    check("抖音链接 短链", mv.is_douyin_link("https://v.douyin.com/iABCDEF/"))
+    check("抖音链接 视频ID", mv.is_douyin_link("7411422848536841506"))
+    check("抖音链接 普通关键词拒绝", not mv.is_douyin_link("周杰伦 晴天"))
+    checkeq("抖音ID /video/", mv.douyin_video_id("https://www.douyin.com/video/7411422848536841506?x=1"), "7411422848536841506")
+    checkeq("抖音ID modal_id", mv.douyin_video_id("https://www.douyin.com/search/x?modal_id=7411422848536841506"), "7411422848536841506")
+    checkeq("抖音ID 纯数字", mv.douyin_video_id("7411422848536841506"), "7411422848536841506")
+
+    // ② 抖音分享页解析：去水印 + 来源/画质/时长
+    mv.MvCandidate d = mv.parse_douyin_share(DY_HTML)
+    check("抖音分享解析 有效", d.url != "")
+    checkeq("抖音分享解析 来源", d.src, "抖音")
+    checkeq("抖音分享解析 作者", d.artist, "周杰伦")
+    check("抖音分享解析 去水印", d.url.starts_with("https://aweme.snssdk.com/aweme/v1/play/") and not strings.has(d.url, "playwm"))
+    checkeq("抖音分享解析 画质", d.qlabel, "720P")
+    check("抖音分享解析 时长", d.dur >= 269.0 and d.dur < 269.1)
+
+    // ③ 头条搜索结果解析
+    Array[mv.ToutiaoRow] tt = mv.parse_toutiao_search(TT_HTML, 10)
+    check("头条搜索 条数", tt.len() == 1)
+    checkeq("头条搜索 group_id", tt[0].gid, "123456789")
+    checkeq("头条搜索 标题", tt[0].title, "周杰伦 - 晴天 官方MV")
+    checkeq("头条搜索 作者", tt[0].media, "音乐UP")
+    checkeq("头条搜索 时长秒", tt[0].duration, "269")
+    check("头条搜索 非视频卡片丢弃", mv.parse_toutiao_search("<script>call(T,{ data: {\"group_id\":\"1\"}})</script>", 10).len() == 0)
+
+    // ④ 头条令牌 / 播放信息解析
+    checkeq("头条播放令牌", mv.parse_toutiao_detail_token(TT_TOKEN_BODY), "Action=GetPlayInfo&video_id=v1")
+    mv.ToutiaoPlay pq = mv.parse_toutiao_play(TT_PLAY)
+    check("头条播放 有效", pq.url != "")
+    checkeq("头条播放 选最高1080", _str(pq.quality), "1080")
+    checkeq("头条播放 标签", pq.qlabel, "1080P")
+    checkeq("头条播放 直链", pq.url, "https://v/1080.mp4")
+
+    // ⑤ 头条候选打分与筛选
+    check("头条筛选 匹配通过", mv.toutiao_row_score("周杰伦 - 晴天 官方MV", "up", "269", "晴天", "周杰伦") > 0)
+    check("头条筛选 歌手不符拒绝", mv.toutiao_row_score("陈奕迅 - 晴天 MV", "up", "269", "晴天", "周杰伦") < 0)
+    check("头条筛选 合集拒绝", mv.toutiao_row_score("周杰伦经典MV合集 晴天", "up", "269", "晴天", "周杰伦") < 0)
+    check("头条筛选 超长拒绝", mv.toutiao_row_score("周杰伦 - 晴天 MV", "up", "5000", "晴天", "周杰伦") < 0)
+    Array[mv.ToutiaoRow] trows = [
+        new mv.ToutiaoRow(gid = "1", title = "陈奕迅 - 晴天 MV", media = "up", duration = "269"),
+        new mv.ToutiaoRow(gid = "2", title = "周杰伦 - 晴天 MV", media = "up", duration = "269"),
+        new mv.ToutiaoRow(gid = "3", title = "周杰伦 - 晴天 官方MV 高清修复", media = "up", duration = "271")
+    ]
+    Array[int] rk = mv.rank_toutiao_rows(trows, "晴天", "周杰伦", 2)
+    check("头条排序 取2个", rk.len() == 2)
+    check("头条排序 首选官方修复", rk.len() >= 1 and rk[0] == 2)
+
+    if failed == 0 {
+        print("通过 " + _str(passed) + " / 失败 0\n")
+        print("test_mv_v21 passed\n")
+    } else {
+        print("通过 " + _str(passed) + " / 失败 " + _str(failed) + "\n")
+        print("test_mv_v21 FAILED\n")
+        _exit(1)
+    }
+}

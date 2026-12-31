@@ -1,0 +1,193 @@
+// test_parser_golden.leno — 解析模块离线金标补全（★ v29 整改第 3 项）
+//   覆盖 migu_core / mv_core / fs_bg 之前未钉住的 JSON/HTML 解析边界：
+//     · 咪咕：多歌手/多专辑拼接、缺字段跳过、auditionsLength=0 与非法直链边界；
+//     · 视频：抖音/头条畸形响应与兜底字段、头条播放多档选优/BackupPlayUrl、
+//              B站搜索错误码与缺字段跳过、时长边界；
+//     · 背景图：歌手/封面匹配优先级与缺失 picUrl、Bing 图片过滤/解码/limit 边界、高清阈值。
+//   全部为离线样本（无网络、无文件写入），可直接进 CI 回归。
+import strings
+import "../songrow.leno" as srow
+import "../migu_core.leno" as migu
+import "../mv_core.leno" as mv
+import "../fs_bg.leno" as fsb
+
+int passed = 0
+int failed = 0
+
+func check(string name, bool ok) {
+    if ok {
+        passed = passed + 1
+        print("  PASS  " + name + "\n")
+    } else {
+        failed = failed + 1
+        print("  FAIL  " + name + "\n")
+    }
+}
+
+func checkeq(string name, string got, string want) {
+    bool ok = got == want
+    check(name, ok)
+    if not ok { print("       got  = [" + got + "] / want = [" + want + "]\n") }
+}
+
+func checkn(string name, int got, int want) {
+    bool ok = got == want
+    check(name, ok)
+    if not ok { print("       got  = " + _str(got) + " / want = " + _str(want) + "\n") }
+}
+
+// ==================== 样本：咪咕 ====================
+const MG_SEARCH_MULTI = "{\"code\":\"000000\",\"songResultData\":{\"result\":[" +
+    "{\"contentId\":\"100\",\"copyrightId\":\"200\",\"name\":\"晴天\",\"singers\":[{\"name\":\"周杰伦\"},{\"name\":\"费玉清\"},{\"name\":\"\"}],\"albums\":[{\"name\":\"\"},{\"name\":\"叶惠美\"}]}," +
+    "{\"contentId\":\"\",\"copyrightId\":\"200\",\"name\":\"缺id应跳过\"}," +
+    "{\"contentId\":\"300\",\"copyrightId\":\"400\",\"name\":\"\"}," +
+    "{\"contentId\":\"500\",\"copyrightId\":\"600\",\"name\":\"无歌手\"}" +
+    "]}}"
+
+const MG_LISTEN_ZERO = "{\"code\":\"000000\",\"data\":{\"auditionsLength\":0,\"url\":\"  https://mg.example/a.mp3  \",\"audioFormatType\":\"PQ\",\"lrcUrl\":\"https://mg.example/a.lrc\",\"song\":{\"duration\":269}}}"
+const MG_LISTEN_BADURL = "{\"code\":\"000000\",\"data\":{\"auditionsLength\":0,\"url\":\"ftp://mg.example/a.mp3\",\"song\":{\"duration\":100}}}"
+const MG_LISTEN_AUDITION0 = "{\"code\":\"000000\",\"data\":{\"url\":\"https://mg.example/trial.mp3\",\"song\":{\"duration\":10}}}"
+
+// ==================== 样本：抖音 / 头条 / B站 ====================
+const DY_FALLBACK_URL = "<script>window._ROUTER_DATA = {\"loaderData\":{\"video_(id)/page\":{\"videoInfoRes\":{\"item_list\":[{\"desc\":\"稻香\",\"author\":{\"nickname\":\"周杰伦\"},\"video\":{\"play_addr\":{\"url_list\":[\"not-a-url\",\"http://aweme.example/playwm/?id=1\"]}}}]}}}}</script>"
+const DY_NO_PLAY = "<script>window._ROUTER_DATA = {\"loaderData\":{\"video_(id)/page\":{\"videoInfoRes\":{\"item_list\":[{\"desc\":\"x\",\"video\":{}}]}}}}</script>"
+
+const TT_MULTI = "<script>call(T,{ data: {\"group_id\":\"1\",\"video_duration\":269,\"display\":{\"title\":{\"text\":\"周杰伦-晴天 官方MV\"}},\"vid\":\"v1\"}})</script>" +
+    "<script>call(T,{ data: {\"group_id\":\"2\",\"video_duration\":0,\"display\":{\"summary\":{\"text\":\"零时长丢弃\"}}}})</script>" +
+    "<script>call(T,{ data: {\"group_id\":\"3\",\"video_duration\":200,\"title\":\"周杰伦-晴天 标题兜底\"}})</script>" +
+    "<script>call(T,{ data: {\"group_id\":\"\",\"video_duration\":200,\"display\":{\"summary\":{\"text\":\"无id丢弃\"}}}})</script>" +
+    "<script>call(T,{ data: {\"group_id\":\"4\",\"video_duration\":180,\"media_name\":\"台\",\"display\":{\"summary\":{\"text\":\"\"}}}})</script>"
+
+const TT_TOKEN_BAD64 = "{\"data\":{\"play_auth_token_v2\":\"!!!\"}}"
+const TT_TOKEN_NOTJSON = "{\"data\":{\"play_auth_token_v2\":\"bm90IGpzb24=\"}}"
+const TT_TOKEN_NOFIELD = "{\"data\":{\"play_auth_token_v2\":\"eyJmb28iOjF9\"}}"
+
+const TT_PLAY_EDGE = "{\"Result\":{\"Data\":{\"PlayInfoList\":[" +
+    "{\"Height\":2160,\"Width\":3840,\"MainPlayUrl\":\"ftp://bad\"}," +
+    "{\"Height\":1080,\"Width\":1920,\"MainPlayUrl\":\"\",\"BackupPlayUrl\":\"https://v.example/1080.mp4\"}," +
+    "{\"Height\":480,\"Width\":640,\"MainPlayUrl\":\"https://v.example/480.mp4\"}" +
+    "]}}}"
+
+const BILI_SEARCH_EDGE = "{\"code\":0,\"data\":{\"result\":[" +
+    "{\"title\":\"<em class=\\\"keyword\\\">周杰伦</em>-晴天 官方MV\",\"author\":\"UP主\",\"bvid\":\"BV1xx\",\"duration\":296}," +
+    "{\"title\":\"缺bv应跳过\",\"author\":\"x\",\"duration\":\"4:56\"}," +
+    "{\"title\":\"\",\"author\":\"x\",\"bvid\":\"BVempty\",\"duration\":\"4:56\"}" +
+    "]}}"
+
+// ==================== 样本：背景图 ====================
+const NE_ARTIST_FALLBACK = "{\"result\":{\"artists\":[" +
+    "{\"name\":\"周杰伦\",\"picUrl\":\"\"}," +
+    "{\"name\":\"周杰伦歌迷会\",\"picUrl\":\"https://img.example/contains.jpg\"}," +
+    "{\"name\":\"陈奕迅\",\"picUrl\":\"https://img.example/wrong.jpg\"}" +
+    "]}}"
+const NE_ARTIST_NORM = "{\"result\":{\"artists\":[{\"name\":\"Jay Chou\",\"picUrl\":\"https://img.example/jay.jpg\"}]}}"
+const NE_COVER_SCORE = "{\"result\":{\"songs\":[" +
+    "{\"name\":\"晴天\",\"ar\":[{\"name\":\"翻唱者\"}],\"al\":{\"picUrl\":\"https://img.example/wrong.jpg\"}}," +
+    "{\"name\":\"晴天\",\"ar\":[{\"name\":\"周杰伦\"}],\"al\":{\"picUrl\":\"https://img.example/right.jpg\"}}," +
+    "{\"name\":\"晴天\",\"ar\":[{\"name\":\"周杰伦\"}],\"al\":{\"picUrl\":\"\"}}" +
+    "]}}"
+const BING_HTML_EDGE = "<div>mrich&quot;murl&quot;:&quot;https:\\/\\/img.example\\/a.jpg?w=1&amp;h=2&quot;,&quot;t&quot;:&quot;雪山风景&quot;</div>" +
+    "<div>murl&quot;:&quot;https://pngtree.com/x.jpg&quot;,&quot;t&quot;:&quot;ok&quot;</div>" +
+    "<div>murl&quot;:&quot;https://img.example/b.jpg&quot;,&quot;t&quot;:&quot;4K海报&quot;</div>" +
+    "<div>murl&quot;:&quot;https://img.example/c.jpg&quot;,&quot;t&quot;:&quot;湖泊&quot;</div>"
+
+main() {
+    print("=== 解析模块离线金标（v29）===\n")
+
+    // ---------- 咪咕搜索解析 ----------
+    Array[srow.SongRow] mg = migu.parsesearch(MG_SEARCH_MULTI, 20)
+    checkn("咪咕: 缺字段项被跳过", mg.len(), 2)
+    checkeq("咪咕: 多歌手用 / 拼接", mg[0].artist, "周杰伦/费玉清")
+    checkeq("咪咕: 取第一个非空专辑", mg[0].album, "叶惠美")
+    checkeq("咪咕: id 复合串", mg[0].id, "100#200")
+    checkeq("咪咕: 无歌手项 artist 空串", mg[1].artist, "")
+    checkeq("咪咕: 无歌手项 id 正常", mg[1].id, "500#600")
+    checkn("咪咕: limit 截断到 1", migu.parsesearch(MG_SEARCH_MULTI, 1).len(), 1)
+
+    // ---------- 咪咕 listen 解析边界 ----------
+    var lz = migu.parselisten(MG_LISTEN_ZERO)
+    checkeq("咪咕 listen: auditionsLength=0 完整链", lz[0], "https://mg.example/a.mp3")
+    checkeq("咪咕 listen: 时长补全", lz[1], "269")
+    checkeq("咪咕 listen: 格式", lz[2], "PQ")
+    checkeq("咪咕 listen: 歌词链", lz[3], "https://mg.example/a.lrc")
+    checkeq("咪咕 listen: 非 http 直链拒绝", migu.parselisten(MG_LISTEN_BADURL)[0], "")
+    checkeq("咪咕 listen: 缺 auditionsLength 字段按 0 放行", migu.parselisten(MG_LISTEN_AUDITION0)[0], "https://mg.example/trial.mp3")
+    var le = migu.parselisten("{\"code\":\"000000\",\"data\":{}}")
+    check("咪咕 listen: 空 data -> 四项空串", le.len() == 4 and le[0] == "" and le[1] == "" and le[2] == "" and le[3] == "")
+
+    // ---------- 抖音 / 头条畸形响应 ----------
+    mv.MvCandidate dy = mv.parse_douyin_share(DY_FALLBACK_URL)
+    check("抖音: 选到有效链", dy.url != "")
+    checkeq("抖音: playwm 去水印并补 https", dy.url, "https://aweme.example/play/?id=1")
+    check("抖音: 缺时长 -> 0.0", dy.dur == 0.0)
+    checkeq("抖音: 来源固定", dy.src, "抖音")
+    check("抖音: 缺 play_addr -> 空", mv.parse_douyin_share(DY_NO_PLAY).url == "")
+    check("抖音: 非分享页 -> 空", mv.parse_douyin_share("<html>no data</html>").url == "")
+    check("抖音: 坏 JSON -> 空", mv.parse_douyin_share("window._ROUTER_DATA = {bad json").url == "")
+
+    Array[mv.ToutiaoRow] tt = mv.parse_toutiao_search(TT_MULTI, 10)
+    checkn("头条: 过滤零时长/缺id/缺标题", tt.len(), 2)
+    checkeq("头条: display.title 兜底", tt[0].title, "周杰伦-晴天 官方MV")
+    checkeq("头条: 顶层 title 兜底", tt[1].title, "周杰伦-晴天 标题兜底")
+    checkeq("头条: 缺 media_name -> 空串", tt[1].media, "")
+    checkn("头条: limit=1 截断", mv.parse_toutiao_search(TT_MULTI, 1).len(), 1)
+    checkn("头条: 非标准 call(T,{data: 格式 -> 0", mv.parse_toutiao_search("call(T,{data:{\"group_id\":\"1\",\"video_duration\":10,\"title\":\"x\"}})", 10).len(), 0)
+
+    checkeq("头条 token: 非法 base64 -> 空", mv.parse_toutiao_detail_token(TT_TOKEN_BAD64), "")
+    checkeq("头条 token: base64 非 JSON -> 空", mv.parse_toutiao_detail_token(TT_TOKEN_NOTJSON), "")
+    checkeq("头条 token: 缺字段 -> 空", mv.parse_toutiao_detail_token(TT_TOKEN_NOFIELD), "")
+    checkeq("头条 token: 非 JSON 包 -> 空", mv.parse_toutiao_detail_token("oops"), "")
+
+    mv.ToutiaoPlay pq = mv.parse_toutiao_play(TT_PLAY_EDGE)
+    checkeq("头条播放: 非 http 跳过 + BackupPlayUrl 兜底", pq.url, "https://v.example/1080.mp4")
+    checkeq("头条播放: 选最高 1080", _str(pq.quality), "1080")
+    checkeq("头条播放: 标签", pq.qlabel, "1080P")
+    var pnone = mv.parse_toutiao_play("{\"Result\":{\"Data\":{\"PlayInfoList\":[]}}}")
+    check("头条播放: 无可用链 -> 默认空", pnone.quality == 0 and pnone.url == "" and pnone.qlabel == "")
+    checkeq("头条播放: 坏响应 -> 默认", _str(mv.parse_toutiao_play("not json").quality), "0")
+
+    // ---------- B站解析边界 ----------
+    Array[mv.BiliRow] bs = mv.parse_bili_search(BILI_SEARCH_EDGE, 10)
+    checkn("B站: 缺 bvid/空标题项跳过", bs.len(), 1)
+    checkeq("B站: 标题去 HTML 标签", bs[0].title, "周杰伦-晴天 官方MV")
+    checkeq("B站: 数字时长转字符串", bs[0].duration, "296")
+    checkn("B站: limit=1 截断", mv.parse_bili_search(BILI_SEARCH_EDGE, 1).len(), 1)
+    checkn("B站: code != 0 -> 空", mv.parse_bili_search("{\"code\":-403,\"data\":{\"result\":[{\"bvid\":\"BV1\",\"title\":\"x\"}]}}", 10).len(), 0)
+    checkn("B站: 非 JSON -> 空", mv.parse_bili_search("oops", 10).len(), 0)
+    checkn("B站时长: 纯数字秒", mv.parse_bili_duration(" 296 "), 296)
+    checkn("B站时长: 非法串 -> 0", mv.parse_bili_duration("abc"), 0)
+    checkn("B站时长: 分:秒", mv.parse_bili_duration("4:56"), 296)
+
+    // ---------- 背景图解析边界 ----------
+    checkeq("歌手图: 精确项无 picUrl 时回退到包含项", fsb.parse_ne_artist(NE_ARTIST_FALLBACK, "周杰伦"), "https://img.example/contains.jpg")
+    checkeq("歌手图: 去空格+小写后精确匹配", fsb.parse_ne_artist(NE_ARTIST_NORM, " jaychou "), "https://img.example/jay.jpg")
+    checkeq("歌手图: 无匹配 -> 空", fsb.parse_ne_artist(NE_ARTIST_NORM, "林俊杰"), "")
+    checkeq("歌手图: want 空 -> 空", fsb.parse_ne_artist(NE_ARTIST_NORM, ""), "")
+    checkeq("歌手图: 坏 JSON -> 空", fsb.parse_ne_artist("oops", "周杰伦"), "")
+
+    checkeq("封面: 歌手不符扣分 -> 选匹配项", fsb.parse_ne_cover(NE_COVER_SCORE, "晴天", "周杰伦"), "https://img.example/right.jpg")
+    checkeq("封面: 不传歌手时标题命中即取", fsb.parse_ne_cover(NE_COVER_SCORE, "晴天", ""), "https://img.example/wrong.jpg")
+    checkeq("封面: 标题/歌手都不匹配 -> 空", fsb.parse_ne_cover(NE_COVER_SCORE, "稻香", "周杰伦"), "")
+    checkeq("封面: 坏 JSON -> 空", fsb.parse_ne_cover("{}", "晴天", "周杰伦"), "")
+
+    var bg = fsb.parse_bing_images(BING_HTML_EDGE, 5)
+    checkn("Bing 图片: 过滤坏源/4K 标题后剩 2 张", bg.len(), 2)
+    checkeq("Bing 图片: 反转义 \\/ 与 &amp;", bg[0], "https://img.example/a.jpg?w=1&h=2")
+    checkeq("Bing 图片: 第二张为湖泊", bg[1], "https://img.example/c.jpg")
+    checkn("Bing 图片: limit=1 只取 1 张", fsb.parse_bing_images(BING_HTML_EDGE, 1).len(), 1)
+    checkn("Bing 图片: limit=0 -> 0 张", fsb.parse_bing_images(BING_HTML_EDGE, 0).len(), 0)
+    checkn("Bing 图片: 无匹配 HTML -> 0", fsb.parse_bing_images("<html>none</html>", 5).len(), 0)
+
+    check("高清阈值: 900x900 通过", fsb.is_hd(900, 900))
+    check("高清阈值: 899x1080 拒绝", not fsb.is_hd(899, 1080))
+    check("高清阈值: 1920x899 拒绝", not fsb.is_hd(1920, 899))
+    check("滑动缓存路径: 带 _s<idx>.img 后缀", fsb.slide_cache_path("dir", "晴天 - 周杰伦", 2).ends_with("_s2.img"))
+    check("滑动缓存路径: 序号不同名字不同", fsb.slide_cache_path("dir", "晴天 - 周杰伦", 0) != fsb.slide_cache_path("dir", "晴天 - 周杰伦", 1))
+
+    print("\n通过 " + _str(passed) + " 项，失败 " + _str(failed) + " 项\n")
+    if failed > 0 {
+        print("test_parser_golden FAILED\n")
+        _exit(1)
+    }
+    print("test_parser_golden passed\n")
+}

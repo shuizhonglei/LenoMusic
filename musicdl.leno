@@ -9,20 +9,21 @@
 //   build\leno.exe musicdl.leno -o D:\Music 晴天      # 指定输出目录
 //   build\leno.exe musicdl.leno --help
 //
-// 当前只打通酷我（kuwo_core.leno + kuwo_lyric.leno）；网易等源按同样结构再加一个 core 文件即可
+// 当前 CLI 仅接入酷我（kuwo_core.leno + kuwo_lyric.leno）；GUI（musicdl_gui.leno）已接入六个音源，共用 dl_engine.leno 引擎
 import strings
 import dirs
 import "WebNet" as net
 import "kuwo_core.leno" as kuwo
 import "kuwo_lyric.leno" as lyric
 import "CLI" as cli          // 2026-10-17：手写参数解析换成 LenoCLI
+import "./netcfg.leno" as netcfg   // ★ 2026-12-28：TLS 策略收敛
+import "./app_version.leno" as appver   // ★ 2026-12-28：版本号唯一来源
 
 use net.(HttpClient)
 use kuwo.(SongInfo)
 
-// 与「关于」弹窗里的 APP_VERSION **同一口径**（发版时两处一起改 ✓ —— 之前这里落在 0.1.0 没跟上 ✗）
-const VERSION = "0.2.13"
-const DEFAULT_LIMIT = 10
+// 版本号：唯一来源在 app_version.leno（与「关于」弹窗共用；发版时与 leno.toml 一起改 ✓）
+const VERSION = appver.APP_VERSION
 
 // ==================== 帮助 ====================
 func printhelp() {
@@ -177,7 +178,7 @@ main() {
     defer client.close()   // 2026-10-31：任何出口都关（中途抛异常也不漏 ffi 回调槽位）
     client.setUserAgent(kuwo.useragent())
     client.setTimeout(20000)
-    client.setSSLVerify(false, false)
+    netcfg.harden(client)
 
     print("正在搜索...")
     Array[SongInfo] songs = kuwo.search(client, keyword, limit)
@@ -202,7 +203,20 @@ main() {
     } else {
         print("开始下载前 " + want + " 首:")
     }
-    int ok = downloadtop(client, songs, want, outdir, wantlyric, lyriconly)
+    // ★ 2026-12-28：WebNet 的 downloadResume 在同一客户端发过酷我搜索请求后会返回 -1
+    //   （实测：同 client 必失败、换新 client 正常；优化前原始版本同样复现）
+    //   ⇒ 下载阶段改用独立客户端，与搜索客户端隔离
+    HttpClient dlclient = net.createClient()
+    if not dlclient.isOk() {
+        print("网络客户端初始化失败")
+        client.close()
+        return
+    }
+    dlclient.setUserAgent(kuwo.useragent())
+    dlclient.setTimeout(20000)
+    netcfg.harden(dlclient)
+    int ok = downloadtop(dlclient, songs, want, outdir, wantlyric, lyriconly)
+    dlclient.close()
     client.close()
 
     print("")
